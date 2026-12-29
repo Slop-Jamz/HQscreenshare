@@ -1,0 +1,37 @@
+[package]
+name = "hq-screenshare"
+version = "0.3.0"
+edition = "2024"
+description = "Native screen sharing rooms with chat, files and per-app audio"
+
+[[bin]]
+name = "hq-screenshare"
+path = "src/main.rs"
+
+[dependencies]
+libwebrtc = "0.5.1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+fastrand = "2"
+wasapi = "0.28"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Gdi", "Win32_Devices_Display", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Foundation", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_System_WinRT", "Win32_System_WinRT_Graphics", "Win32_System_WinRT_Graphics_Capture", "Win32_System_WinRT_Direct3D11", "Win32_UI_WindowsAndMessaging"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links"] }
+rfd = "0.18"
+log = "0.4"
+rumqttc = { version = "0.25", default-features = false, features = ["use-native-tls"] }
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+ed25519-dalek = "2"
+
+[dev-dependencies]
+getrandom = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,7 @@
+# Link the C runtime statically: libwebrtc is built with /MT, and it means the
+# exe runs on any Windows 10/11 PC without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+# release.ps1 adds options that keep the build PC's folder names out of the published exe.
+rustflags = [
+    "-C", "target-feature=+crt-static",
+]
