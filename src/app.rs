@@ -1,7 +1,8 @@
 //! egui user interface.
 use crate::audio::{self, AudioChoice};
-use crate::protocol::{clean_code, ChatLine, LineKind};
-use crate::room::{self, Cmd, Mode, Phase, Quality, Shared, Tone, Turn};
+use crate::files::fmt_size;
+use crate::protocol::{clean_code, ChatLine, FileEntry, LineKind};
+use crate::room::{self, Cmd, Mode, Phase, Quality, Shared, Tone, Transfer, Turn};
 use crate::update::{self, Updater};
 use crate::video::{self, VideoChoice};
 use crate::view::View;
@@ -69,6 +70,13 @@ fn add_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Chat, Files }
+
+/// Questions asked before something is cut off or deleted.
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm { Close, Leave, DeleteUploads }
+
 pub struct App {
     rt: tokio::runtime::Runtime,
     ctx: egui::Context,
@@ -86,6 +94,12 @@ pub struct App {
     // view
     chat_in: String,
     show_chat: bool,
+    tab: Tab,
+    confirm: Option<Confirm>,
+    /// The user agreed to close although files are being transferred.
+    may_close: bool,
+    /// Rooms that were left and may still be tidying up.
+    left: Vec<Arc<Shared>>,
     fullscreen: bool,
     remote_tex: Option<TextureHandle>,
     remote_seq: u64,
@@ -118,7 +132,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             shared: None, cmd: None, settings, code_in: String::new(), start_error: None,
             sources: Vec::new(), source: None, audio_opts: Vec::new(), audio: AudioChoice::System, quality: Quality::default(),
-            chat_in: String::new(), show_chat: true, fullscreen: false,
+            chat_in: String::new(), show_chat: true, tab: Tab::Chat, confirm: None, may_close: false, left: Vec::new(), fullscreen: false,
             remote_tex: None, remote_seq: 0, drawn: 0, drawn_at: std::time::Instant::now(), preview_tex: None, preview_seq: 0, volume: 1.0,
             view: View::default(),
             updater: { let ctx = cc.egui_ctx.clone(); Updater::new(move || ctx.request_repaint()) },
@@ -141,6 +155,43 @@ impl App {
             self.volume = 0.0;
             self.start_room(Mode::Join { name: "Demo Viewer".into(), code: c.into(), turn: None });
         }
+    }
+
+    fn busy(&self) -> bool { self.shared.as_ref().is_some_and(|s| s.st.lock().unwrap().busy()) }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm else { return };
+        // The transfers may finish while the question is open.
+        if self.shared.is_none() || (c != Confirm::DeleteUploads && !self.busy()) { self.confirm = None; return; }
+        let is_host = self.shared.as_ref().unwrap().st.lock().unwrap().is_host;
+        let (title, text, yes, no) = match c {
+            Confirm::DeleteUploads => ("Delete all uploaded files?", "Nobody in the room can download them any more. The people who uploaded them keep their own files.", "Delete", "Keep"),
+            _ => ("Files are still transferring", if is_host { "Leaving now stops them and ends the room for everyone." } else { "Leaving now stops them. Unfinished files are deleted." },
+                if c == Confirm::Close { "Close anyway" } else if is_host { "End room anyway" } else { "Leave anyway" }, "Keep going"),
+        };
+        let (mut go, mut stay) = (false, false);
+        let r = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading(title);
+            ui.add_space(6.0);
+            ui.label(text);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                stay = ui.button(no).clicked();
+                go = ui.add(egui::Button::new(RichText::new(yes).color(Color32::WHITE)).fill(tone_color(Tone::Bad))).clicked();
+            });
+        });
+        if go {
+            match c {
+                Confirm::Close => { self.may_close = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                Confirm::Leave => { self.back_to_start(); }
+                Confirm::DeleteUploads => {
+                    let ids = self.shared.as_ref().unwrap().st.lock().unwrap().files.iter().filter(|f| !f.host).map(|f| f.id.clone()).collect();
+                    self.send(Cmd::Remove(ids));
+                }
+            }
+        }
+        if go || stay || r.should_close() { self.confirm = None; }
     }
 
     fn send(&self, c: Cmd) { if let Some(tx) = &self.cmd { let _ = tx.send(c); } }
@@ -183,7 +234,10 @@ impl App {
             let st = sh.st.lock().unwrap();
             self.start_error = if st.code.is_empty() { st.banner.clone() } else { None };
         }
-        self.shared = None; self.cmd = None;
+        self.left.retain(|s| !s.closed.load(Ordering::Acquire));
+        self.left.extend(self.shared.take());
+        self.cmd = None; // ends the session
+        self.confirm = None; self.tab = Tab::Chat;
         if self.fullscreen { self.fullscreen = false; self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)); }
     }
 }
@@ -195,12 +249,6 @@ fn name_color(name: &str) -> Color32 {
     let h = name.bytes().fold(0u32, |h, b| (h.wrapping_mul(31).wrapping_add(b as u32)) % 360) as f32 / 360.0;
     egui::ecolor::Hsva::new(h, 0.55, 0.95, 1.0).into()
 }
-fn fmt_size(n: u64) -> String {
-    let u = ["B", "KB", "MB", "GB"];
-    let (mut f, mut i) = (n as f64, 0);
-    while f >= 1024.0 && i < 3 { f /= 1024.0; i += 1; }
-    if i == 0 { format!("{n} B") } else { format!("{f:.1} {}", u[i]) }
-}
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style()).fill(Color32::from_rgb(0x20, 0x24, 0x2d)).corner_radius(8.0).inner_margin(14.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -209,7 +257,23 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for App {
+    /// Ends the room properly when the window is closed: viewers are told, and
+    /// uploads and unfinished downloads are deleted.
+    fn on_exit(&mut self) {
+        self.cmd = None;
+        self.left.extend(self.shared.take());
+        let t = std::time::Instant::now();
+        while t.elapsed().as_secs() < 5 && self.left.iter().any(|s| !s.closed.load(Ordering::Acquire)) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|i| i.viewport().close_requested()) && !self.may_close && self.busy() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Confirm::Close);
+        }
+        self.confirm_dialog(ui.ctx());
         let ended_back = self.shared.as_ref().map(|s| {
             let st = s.st.lock().unwrap();
             st.phase == Phase::Ended && (st.code.is_empty() || st.banner.is_none() && !st.is_host && st.code.is_empty())
@@ -330,9 +394,9 @@ impl App {
     fn room_screen(&mut self, ui: &mut egui::Ui) {
         let sh = self.shared.clone().unwrap();
         // snapshot what we need this frame
-        let (phase, is_host, code, status, tone, banner, sharing, remote_sharing, stats, host_name, viewers, hdr_active) = {
+        let (phase, is_host, code, status, tone, banner, sharing, remote_sharing, stats, host_name, viewers, hdr_active, uploads, free) = {
             let s = sh.st.lock().unwrap();
-            (s.phase, s.is_host, s.code.clone(), s.status.clone(), s.tone, s.banner.clone(), s.sharing, s.remote_sharing, s.stats.clone(), s.host_name.clone(), s.viewers, s.hdr_active)
+            (s.phase, s.is_host, s.code.clone(), s.status.clone(), s.tone, s.banner.clone(), s.sharing, s.remote_sharing, s.stats.clone(), s.host_name.clone(), s.viewers, s.hdr_active, s.uploads_bytes, s.disk_free)
         };
 
         // dropped files -> share
@@ -350,6 +414,14 @@ impl App {
                             ui.label("Room code");
                             ui.label(RichText::new(&code).monospace().strong().size(16.0));
                             if ui.button("Copy").clicked() { ui.ctx().copy_text(code.clone()); }
+                            ui.separator();
+                            let low = free.is_some_and(|f| f < LOW_SPACE);
+                            let text = RichText::new(format!("Uploads: {}", fmt_size(uploads)));
+                            let tip = format!("Space on this PC taken by files viewers uploaded. They are deleted when the room ends.{}\nClick to see the files.",
+                                free.map(|f| format!("\n{} free on the drive.", fmt_size(f))).unwrap_or_default());
+                            if ui.add(egui::Button::new(if low && uploads > 0 { text.color(tone_color(Tone::Warn)) } else { text })).on_hover_text(tip).clicked() {
+                                (self.show_chat, self.tab) = (true, Tab::Files);
+                            }
                         } else {
                             ui.separator();
                             ui.label(format!("Watching {host_name}'s room · code {code}"));
@@ -359,11 +431,12 @@ impl App {
                         let leave = match phase { Phase::Ended => "Back", _ if is_host => "End room", _ => "Leave" };
                         if ui.add(egui::Button::new(RichText::new(leave).color(Color32::WHITE)).fill(tone_color(Tone::Bad))).clicked() {
                             if phase == Phase::Ended { self.back_to_start(); return; }
+                            if self.busy() { self.confirm = Some(Confirm::Leave); return; }
                             self.send(Cmd::Leave);
                             self.back_to_start();
                             return;
                         }
-                        if phase == Phase::InRoom && ui.button(if self.show_chat { "Hide chat" } else { "Show chat" }).clicked() { self.show_chat = !self.show_chat; }
+                        if phase == Phase::InRoom && ui.button(if self.show_chat { "Hide side panel" } else { "Chat and files" }).clicked() { self.show_chat = !self.show_chat; }
                     });
                 });
                 if let Some(b) = &banner { ui.colored_label(tone_color(Tone::Warn), b); }
@@ -374,7 +447,7 @@ impl App {
         if self.shared.is_none() { return; }
 
         if self.show_chat && phase != Phase::Connecting && !self.fullscreen {
-            egui::Panel::right("chat").resizable(true).default_size(320.0).min_size(240.0).show(ui, |ui| self.chat_panel(ui, &sh, phase));
+            egui::Panel::right("chat").resizable(true).default_size(320.0).min_size(240.0).show(ui, |ui| self.side_panel(ui, &sh, phase));
         }
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
@@ -526,10 +599,21 @@ impl App {
         });
     }
 
-    fn chat_panel(&mut self, ui: &mut egui::Ui, sh: &Arc<Shared>, phase: Phase) {
-        let (roster, host, lines, transfers, my_name, files_ready, is_host) = {
+    fn is_host(&self) -> bool { self.shared.as_ref().is_some_and(|s| s.st.lock().unwrap().is_host) }
+
+    fn save_as(&mut self, id: &str, name: &str) {
+        if let Some(dest) = rfd::FileDialog::new().set_title("Save file").set_file_name(crate::files::safe_file_name(name)).save_file() {
+            self.send(Cmd::Download { id: id.to_string(), dest });
+        }
+    }
+    fn pick_and_share(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().set_title("Share files with the room").pick_files() { self.send(Cmd::ShareFiles(paths)); }
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui, sh: &Arc<Shared>, phase: Phase) {
+        let (roster, host, files, transfers, can_files) = {
             let s = sh.st.lock().unwrap();
-            (s.roster.clone(), s.host_name.clone(), s.lines.clone(), s.transfers.clone(), s.my_name.clone(), s.files_ready, s.is_host)
+            (s.roster.clone(), s.host_name.clone(), s.files.len(), s.transfers.clone(), phase == Phase::InRoom && (s.is_host || s.files_ready))
         };
         ui.add_space(6.0);
         ui.strong(format!("In room ({})", roster.len()));
@@ -540,40 +624,150 @@ impl App {
             }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Chat, "Chat");
+            ui.selectable_value(&mut self.tab, Tab::Files, if files > 0 { format!("Files ({files})") } else { "Files".into() });
+        });
+        ui.separator();
 
-        egui::Panel::bottom("chat_input").show_separator_line(false).show(ui, |ui| {
-            for t in &transfers {
-                ui.label(RichText::new(t.finished.clone().unwrap_or_else(|| t.label.clone())).small().weak());
-                if t.finished.is_none() { ui.add(egui::ProgressBar::new(if t.total > 0 { t.done as f32 / t.total as f32 } else { 0.0 }).desired_height(4.0)); }
-            }
+        egui::Panel::bottom("side_bottom").show_separator_line(false).show(ui, |ui| {
+            self.transfer_rows(ui, &transfers);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let can_files = is_host || files_ready;
-                if ui.add_enabled(phase == Phase::InRoom && can_files, egui::Button::new("📎"))
-                    .on_hover_text("Share files with the room (or drag files onto the window)").clicked() {
-                    if let Some(paths) = rfd::FileDialog::new().set_title("Share files with the room").pick_files() { self.send(Cmd::ShareFiles(paths)); }
-                }
-                let send_w = 56.0;
-                let r = ui.add_enabled(phase == Phase::InRoom, egui::TextEdit::singleline(&mut self.chat_in).hint_text("Say something…").char_limit(500)
-                    .desired_width(ui.available_width() - send_w));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let input_id = r.id;
-                drop(r);
-                if (ui.add_enabled(phase == Phase::InRoom, egui::Button::new("Send")).clicked() || enter) && !self.chat_in.trim().is_empty() {
-                    let text = std::mem::take(&mut self.chat_in);
-                    self.send(Cmd::Say(text));
-                    ui.memory_mut(|m| m.request_focus(input_id));
-                }
-            });
+            if self.tab == Tab::Chat { self.chat_input(ui, phase, can_files); }
+            else if ui.add_enabled(can_files, egui::Button::new("Share files…").min_size(egui::vec2(ui.available_width(), 0.0)))
+                .on_hover_text("Or drag files onto the window").clicked() { self.pick_and_share(); }
             ui.add_space(6.0);
         });
+        match self.tab {
+            Tab::Chat => {
+                let lines = sh.st.lock().unwrap().lines.clone();
+                egui::ScrollArea::vertical().id_salt("chat").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    for line in &lines { self.chat_line(ui, line, can_files); }
+                });
+            }
+            Tab::Files => self.files_tab(ui, sh, &transfers, can_files),
+        }
+    }
 
-        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-            for line in &lines { self.chat_line(ui, line, &my_name); }
+    /// Running transfers above the input. In the Files tab downloads show at their file instead.
+    fn transfer_rows(&mut self, ui: &mut egui::Ui, transfers: &[Transfer]) {
+        let rows: Vec<&Transfer> = transfers.iter().filter(|t| t.finished.is_some() || self.tab == Tab::Chat || t.file.is_none()).collect();
+        let waiting = rows.iter().filter(|t| t.finished.is_none() && !t.started).count();
+        let ended: Vec<_> = rows.iter().filter(|t| t.finished.is_some()).collect();
+        for t in &ended[ended.len().saturating_sub(3)..] {
+            let text = t.finished.as_deref().unwrap();
+            ui.add(egui::Label::new(RichText::new(text).small().weak()).truncate()).on_hover_text(text);
+        }
+        for t in rows.iter().filter(|t| t.finished.is_none() && t.started).take(4) {
+            self.transfer_row(ui, &t.label, t);
+        }
+        if waiting > 0 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{waiting} more waiting")).small().weak());
+                if ui.small_button("Cancel them").clicked() {
+                    for t in rows.iter().filter(|t| t.finished.is_none() && !t.started) { self.send(Cmd::Cancel(t.id)); }
+                }
+            });
+        }
+    }
+    fn transfer_row(&mut self, ui: &mut egui::Ui, label: &str, t: &Transfer) {
+        self.row(ui, |ui| { ui.add(egui::Label::new(RichText::new(label).small()).truncate()).on_hover_text(label); },
+            |app, ui| if ui.small_button("Cancel").clicked() { app.send(Cmd::Cancel(t.id)); });
+        ui.label(RichText::new(t.detail()).small().weak());
+        ui.add(egui::ProgressBar::new(if t.total > 0 { t.done as f32 / t.total as f32 } else { 0.0 }).desired_height(4.0));
+    }
+    /// Text that shortens to make room for the buttons on its right.
+    fn row(&mut self, ui: &mut egui::Ui, text: impl FnOnce(&mut egui::Ui), buttons: impl FnOnce(&mut App, &mut egui::Ui)) {
+        let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y); // one line, not all the height that is left
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            buttons(self, ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), text);
         });
     }
 
-    fn chat_line(&mut self, ui: &mut egui::Ui, l: &ChatLine, _me: &str) {
+    fn chat_input(&mut self, ui: &mut egui::Ui, phase: Phase, can_files: bool) {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(can_files, egui::Button::new("📎"))
+                .on_hover_text("Share files with the room (or drag files onto the window)").clicked() { self.pick_and_share(); }
+            let send_w = 56.0;
+            let r = ui.add_enabled(phase == Phase::InRoom, egui::TextEdit::singleline(&mut self.chat_in).hint_text("Say something…").char_limit(500)
+                .desired_width(ui.available_width() - send_w));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let input_id = r.id;
+            drop(r);
+            if (ui.add_enabled(phase == Phase::InRoom, egui::Button::new("Send")).clicked() || enter) && !self.chat_in.trim().is_empty() {
+                let text = std::mem::take(&mut self.chat_in);
+                self.send(Cmd::Say(text));
+                ui.memory_mut(|m| m.request_focus(input_id));
+            }
+        });
+    }
+
+    fn files_tab(&mut self, ui: &mut egui::Ui, sh: &Arc<Shared>, transfers: &[Transfer], can_files: bool) {
+        let (files, saved, me, is_host, bytes, count, free, sending) = {
+            let s = sh.st.lock().unwrap();
+            (s.files.clone(), s.saved.clone(), s.my_name.clone(), s.is_host, s.uploads_bytes, s.uploads_count, s.disk_free, s.sending)
+        };
+        if is_host {
+            egui::Frame::group(ui.style()).fill(Color32::from_rgb(0x20, 0x24, 0x2d)).corner_radius(6.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Uploaded files on this PC").small().weak());
+                self.row(ui, |ui| { ui.label(RichText::new(fmt_size(bytes)).strong().size(20.0)); },
+                    |app, ui| if ui.add_enabled(files.iter().any(|f| !f.host), egui::Button::new("Delete all")).clicked() { app.confirm = Some(Confirm::DeleteUploads); });
+                let mut t = format!("{count} file{}", if count == 1 { "" } else { "s" });
+                if let Some(f) = free { t += &format!(" · {} free on the drive", fmt_size(f)); }
+                let low = free.is_some_and(|f| f < LOW_SPACE);
+                ui.label(if low { RichText::new(t).small().color(tone_color(Tone::Warn)) } else { RichText::new(t).small().weak() });
+                ui.label(RichText::new("Deleted when the room ends").small().weak());
+            });
+            if sending > 0 { ui.label(RichText::new(format!("Viewers are downloading {sending} file{}", if sending == 1 { "" } else { "s" })).small()); }
+            ui.add_space(4.0);
+        }
+        let running = |id: &str| transfers.iter().find(|t| t.finished.is_none() && t.file.as_deref() == Some(id));
+        let mine = |f: &FileEntry| if is_host { f.host } else { f.from == me };
+        let open: Vec<String> = files.iter().filter(|f| !mine(f) && running(&f.id).is_none() && !saved.contains_key(&f.id)).map(|f| f.id.clone()).collect();
+        if open.len() > 1 && can_files {
+            if ui.button(format!("Download all ({})", open.len())).on_hover_text("Pick a folder to save them in").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Save all files in this folder").pick_folder() { self.send(Cmd::DownloadAll { ids: open, dir }); }
+            }
+            ui.add_space(4.0);
+        }
+        if files.is_empty() {
+            ui.label(RichText::new("No files yet. Everyone in the room can share files here.").weak());
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]).show(ui, |ui| {
+            for f in files.iter().rev() {
+                ui.push_id(&f.id, |ui| {
+                    let run = running(&f.id);
+                    ui.add(egui::Label::new(RichText::new(&f.name).strong()).truncate()).on_hover_text(&f.name);
+                    let info = match (run, saved.get(&f.id)) {
+                        (Some(t), _) => t.detail(),
+                        (None, Some(_)) => format!("{} · saved", fmt_size(f.size)),
+                        _ if mine(f) => format!("{} · shared by you", fmt_size(f.size)),
+                        _ => format!("{} · from {}", fmt_size(f.size), f.from),
+                    };
+                    self.row(ui, |ui| { ui.add(egui::Label::new(RichText::new(&info).small().weak()).truncate()).on_hover_text(&info); }, |app, ui| {
+                        if is_host {
+                            let tip = if f.host { "Stop sharing this file. Your own file stays where it is." } else { "Delete this upload from the room and this PC" };
+                            if ui.add_enabled(can_files, egui::Button::new("Remove")).on_hover_text(tip).clicked() { app.send(Cmd::Remove(vec![f.id.clone()])); }
+                        }
+                        if let Some(t) = run {
+                            if ui.button("Cancel").clicked() { app.send(Cmd::Cancel(t.id)); }
+                        } else if let Some(p) = saved.get(&f.id) {
+                            if ui.button("Show").on_hover_text(p.display().to_string()).clicked() { show_in_folder(p); }
+                        } else if !mine(f) && ui.add_enabled(can_files, egui::Button::new("Download")).clicked() { app.save_as(&f.id, &f.name); }
+                    });
+                    if let Some(t) = run.filter(|t| t.started) {
+                        ui.add(egui::ProgressBar::new(if t.total > 0 { t.done as f32 / t.total as f32 } else { 0.0 }).desired_height(4.0));
+                    }
+                    ui.separator();
+                });
+            }
+        });
+    }
+
+    fn chat_line(&mut self, ui: &mut egui::Ui, l: &ChatLine, can: bool) {
         match l.kind {
             LineKind::System => { ui.label(RichText::new(&l.text).italics().weak().small()); }
             _ => {
@@ -583,24 +777,32 @@ impl App {
                     let t = chrono_local(secs);
                     ui.label(RichText::new(t).weak().small());
                     ui.label(RichText::new(format!("{}{}", l.from, if l.host { " ★" } else { "" })).strong().color(name_color(&l.from)));
-                    if l.kind == LineKind::Chat { ui.label(&l.text); } else { ui.label("shared a file"); }
+                    if l.kind == LineKind::Chat { ui.label(&l.text); }
+                    else if l.file.is_some() { ui.label("shared a file"); }
+                    else { ui.label("shared a file that was removed:"); ui.label(RichText::new(&l.text).weak()); }
                 });
                 if let Some(f) = &l.file {
                     egui::Frame::group(ui.style()).corner_radius(6.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(format!("📄 {}", truncate(&f.name, 30))).on_hover_text(&f.name);
                             ui.label(RichText::new(fmt_size(f.size)).weak().small());
-                            if ui.button("Download").clicked() {
-                                if let Some(dest) = rfd::FileDialog::new().set_title("Save file").set_file_name(&f.name).save_file() {
-                                    self.send(Cmd::Download { id: f.id.clone(), name: f.name.clone(), size: f.size, dest });
-                                }
-                            }
+                            // The host's own files are already on the host's PC.
+                            if can && !(l.host && self.is_host()) && ui.button("Download").clicked() { self.save_as(&f.id, &f.name); }
                         });
                     });
                 }
             }
         }
     }
+}
+
+/// The host's storage display turns orange below this much free space.
+const LOW_SPACE: u64 = 5 << 30;
+
+/// Opens the folder of a saved file with the file selected.
+fn show_in_folder(p: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
 }
 
 fn truncate(s: &str, n: usize) -> String {

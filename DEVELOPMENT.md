@@ -21,6 +21,11 @@ with the 6-letter room code watches, chats and swaps files. Ships as a single ex
   their own window; the stream arrives in the resolution the host picked either way.
 - **Audio** can be one program only (Windows process-loopback capture), all system audio
   except this app, or any input device.
+- **Files**: viewers' uploads are kept in `%TEMP%\hq-screenshare-<pid>-<random>` on the host's PC, whose size the
+  host always sees, until the room ends. The folder's `in-use` file stays locked while the app runs; at startup
+  the app deletes folders without that lock. The host's own files are read from where they are and never deleted.
+  Downloads are named `.part` until complete. The receiver confirms what it has written (`Ack`) so a slow
+  disk can't fill the memory. Versions up to 0.3.0 don't confirm; new messages must stay optional.
 - **Updates**: at startup the app reads the latest release of Slop-Jamz/HQscreenshare and offers a
   newer version on the start screen. Updates must be signed with the developer's key
   (`update-key.pub` is the public half); the app swaps its own exe and restarts.
@@ -36,6 +41,7 @@ The C runtime is linked statically (`.cargo/config.toml`), matching libwebrtc's 
 ## Test
 `hq-screenshare.exe --selftest` runs a host and a viewer in one process over the real
 brokers and checks join, chat, video, file transfer and room end; writes `selftest.txt`.
+`--filetest` runs only the file checks (about 10 s).
 `HQSS_CODEC=gpu/H264` (or `gpu/AV1`, `video/VP9`) picks the codec under test.
 `cargo run --release --example hwtest` checks the GPU encoders on their own.
 `cargo run --release --example hdrcheck` shows patches of known brightness and prints the converted
@@ -47,6 +53,7 @@ Set `HQSS_DEBUG=1` for a signaling/connection trace on stderr.
 ## Source map
 - `src/app.rs` – egui UI
 - `src/room.rs` – session engine (host + viewer), quality, stats, files
+- `src/files.rs` – sending files, safe names, disk space, the upload folder and its cleanup
 - `src/signaling.rs` – encrypted MQTT signaling
 - `src/video.rs` – screen/window capture (+ GPU encode feed)
 - `src/wgc.rs` – window and HDR screen capture (Windows.Graphics.Capture; libwebrtc is the fallback)

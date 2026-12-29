@@ -2,6 +2,7 @@
 //! all room state; WebRTC callbacks and UI commands reach it as `Ev`s. The UI
 //! reads `Shared::st` (a snapshot it renders every frame) and sends `Cmd`s.
 use crate::audio::{AudioCapture, AudioChoice};
+use crate::files::{self, fmt_size, safe_file_name, send_msg, FileJob, Flow, Out, Part, Progress, Rx, Stop, UploadDir};
 use crate::playback::Player;
 use crate::protocol::*;
 use crate::signaling::{SigEvent, Signaling};
@@ -28,10 +29,9 @@ use libwebrtc::video_stream::native::NativeVideoStream;
 use libwebrtc::video_track::RtcVideoTrack;
 use libwebrtc::MediaType;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -50,10 +50,44 @@ pub enum Tone { #[default] Neutral, Ok, Warn, Bad }
 pub struct Transfer {
     pub id: u64,
     pub label: String,
+    /// The room file being downloaded, None for uploads.
+    pub file: Option<String>,
+    /// False while it waits for the ones before it.
+    pub started: bool,
     pub done: u64,
     pub total: u64,
+    /// Bytes per second, 0 until known.
+    pub rate: f64,
+    mark: Option<(Instant, u64)>,
     pub finished: Option<String>,
     pub finished_at: Option<Instant>,
+}
+
+impl Transfer {
+    fn finish(&mut self, text: String) {
+        if self.finished.is_none() { self.finished = Some(text); self.finished_at = Some(Instant::now()); }
+    }
+    fn progress(&mut self, done: u64) {
+        self.done = done;
+        let now = Instant::now();
+        let Some((t, before)) = self.mark else { self.mark = Some((now, done)); return };
+        let dt = now.duration_since(t).as_secs_f64();
+        if dt < 0.7 { return; }
+        let r = done.saturating_sub(before) as f64 / dt;
+        self.rate = if self.rate > 0.0 { self.rate * 0.6 + r * 0.4 } else { r };
+        self.mark = Some((now, done));
+    }
+    /// "12.0 MB of 80.0 MB, 9.1 MB/s, 8 s left"
+    pub fn detail(&self) -> String {
+        if !self.started { return "Waiting its turn".into(); }
+        let mut t = format!("{} of {}", fmt_size(self.done), fmt_size(self.total));
+        if self.rate > 1.0 {
+            let s = (self.total.saturating_sub(self.done) as f64 / self.rate).ceil();
+            t += &format!(", {}/s, ", fmt_size(self.rate as u64));
+            t += &if s < 60.0 { format!("{s:.0} s left") } else if s < 3600.0 { format!("{:.0} min left", (s / 60.0).ceil()) } else { format!("{:.1} h left", s / 3600.0) };
+        }
+        t
+    }
 }
 
 #[derive(Default)]
@@ -85,7 +119,30 @@ pub struct State {
     pub stats: String,
     pub transfers: Vec<Transfer>,
     pub files_ready: bool,
+    /// Files that can be downloaded from the room, oldest first.
+    pub files: Vec<FileEntry>,
+    /// Where files saved during this session went, by file id.
+    pub saved: HashMap<String, PathBuf>,
+    /// Host: space taken by files viewers uploaded, including unfinished ones.
+    pub uploads_bytes: u64,
+    pub uploads_count: usize,
+    /// Host: space left on the drive that holds the uploads.
+    pub disk_free: Option<u64>,
+    /// Host: downloads by viewers that are running or waiting.
+    pub sending: usize,
     pub viewers: usize,
+}
+
+impl State {
+    /// Something would be cut off if the room was left now.
+    pub fn busy(&self) -> bool {
+        self.phase == Phase::InRoom && (self.sending > 0 || self.transfers.iter().any(|t| t.finished.is_none()))
+    }
+    fn add_file(&mut self, f: FileEntry) { if !self.files.iter().any(|x| x.id == f.id) { self.files.push(f); } }
+    fn drop_files(&mut self, ids: &[String]) {
+        self.files.retain(|f| !ids.contains(&f.id));
+        for l in &mut self.lines { if l.file.as_ref().is_some_and(|f| ids.contains(&f.id)) { l.file_gone(); } }
+    }
 }
 
 pub struct Shared {
@@ -95,6 +152,8 @@ pub struct Shared {
     pub volume: Arc<AtomicU32>,
     /// Self-test only: when Some, received audio (48 kHz stereo) is copied here.
     pub audio_tap: Mutex<Option<Vec<i16>>>,
+    /// The session is over and its temporary files are gone.
+    pub closed: AtomicBool,
     pub repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -106,6 +165,7 @@ impl Shared {
             preview: Arc::new(Mutex::new(Preview::default())),
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             audio_tap: Mutex::new(None),
+            closed: AtomicBool::new(false),
             repaint: Box::new(repaint),
         })
     }
@@ -150,7 +210,14 @@ pub enum Cmd {
     SetAudio(AudioChoice),
     Quality(Quality),
     ShareFiles(Vec<PathBuf>),
-    Download { id: String, name: String, size: u64, dest: PathBuf },
+    /// Save a file from the room as `dest`.
+    Download { id: String, dest: PathBuf },
+    /// Save several files into a folder, without replacing anything there.
+    DownloadAll { ids: Vec<String>, dir: PathBuf },
+    /// Stop a transfer (`Transfer::id`).
+    Cancel(u64),
+    /// Host: take files out of the room. Uploaded copies are deleted, the host's own files are not.
+    Remove(Vec<String>),
     Leave,
 }
 
@@ -160,8 +227,10 @@ pub fn start(rt: &tokio::runtime::Handle, shared: Arc<Shared>, mode: Mode) -> Un
     let (cmd_tx, mut cmd_rx) = unbounded_channel::<Cmd>();
     let (ev_tx, mut ev_rx) = unbounded_channel::<Ev>();
     let fwd = ev_tx.clone();
-    rt.spawn(async move { while let Some(c) = cmd_rx.recv().await { if fwd.send(Ev::Cmd(c)).is_err() { break; } } });
-    let handle = rt.clone();
+    rt.spawn(async move { while let Some(c) = cmd_rx.recv().await { if fwd.send(Ev::Cmd(c)).is_err() { return; } }
+        let _ = fwd.send(Ev::Cmd(Cmd::Leave)); // the UI let go of the room
+    });
+    let (handle, sh) = (rt.clone(), shared.clone());
     rt.spawn(async move {
         let mut eng = Engine::new(shared, handle, ev_tx.clone(), &mode);
         eng.begin(mode).await;
@@ -174,6 +243,8 @@ pub fn start(rt: &tokio::runtime::Handle, shared: Arc<Shared>, mode: Mode) -> Un
             if !eng.handle(ev).await { break; }
         }
         eng.shutdown();
+        drop(eng);
+        sh.closed.store(true, Ordering::Release);
     });
     cmd_tx
 }
@@ -191,25 +262,32 @@ enum Ev {
     ChClosed { peer: String, label: String },
     Data { peer: String, label: String, binary: bool, data: Vec<u8> },
     ViewerChannel(DataChannel),
-    Xfer { id: u64, done: u64, total: u64 },
-    XferDone { id: u64, text: String },
+    Send { xfer: u64, p: Progress },
+    Saved { xfer: u64, id: String, name: String, res: Result<PathBuf, String> },
     JoinTimeout,
     JoinRetry,
     NoHost,
     Tick,
 }
 
-struct Incoming {
-    id: Option<String>,
+/// Host: an upload being received.
+struct Incoming { name: String, part: Part, xfer: u64 }
+
+/// Viewer: a download that was asked for. The host answers them in order.
+struct Want {
+    id: String,
     name: String,
     size: u64,
-    got: u64,
-    file: std::fs::File,
-    path: PathBuf,
+    dest: PathBuf,
     xfer: u64,
+    part: Option<Part>,
+    started: bool,
+    /// Cancelled or failed; whatever still arrives is thrown away.
+    dropped: bool,
 }
 
-struct FileJob { path: PathBuf, head: String, tail: String, xfer: u64, done_text: String }
+/// Host: a file on its way to a viewer.
+struct Sending { xfer: u64, peer: String, id: String, stop: Stop }
 
 struct Viewer {
     name: Option<String>,
@@ -218,13 +296,20 @@ struct Viewer {
     vsender: RtpSender,
     asender: RtpSender,
     incoming: Option<Incoming>,
-    files_q: UnboundedSender<FileJob>,
+    fch: DataChannel,
+    files_q: UnboundedSender<Out>,
+    flow: Arc<Flow>,
+    rx: Rx,
     remote_set: bool,
+    /// What it was sent to connect, to repeat if it doesn't answer.
+    told: Vec<(&'static str, Value)>,
+    /// When the connection was lost, unless it came back.
+    lost: Option<Instant>,
     pending_ice: Vec<IceCandidate>,
 }
 
-struct HostFile { name: String, size: u64, path: PathBuf }
-struct PendingDl { name: String, dest: PathBuf, xfer: u64 }
+/// `stored`: an uploaded copy in the upload folder. Otherwise it is the host's own file: never delete it.
+struct HostFile { name: String, size: u64, path: PathBuf, stored: bool }
 
 struct Engine {
     sh: Arc<Shared>,
@@ -238,6 +323,8 @@ struct Engine {
     code: String,
     ended: bool,
     next_xfer: u64,
+    /// Own uploads (viewer) and saves (host) that can be cancelled, by transfer.
+    stops: HashMap<u64, Stop>,
     stats_prev: HashMap<String, (u64, Instant)>,
     // ---- host ----
     codec: String,
@@ -255,15 +342,19 @@ struct Engine {
     audio_choice: AudioChoice,
     files: HashMap<String, HostFile>,
     history: Vec<ChatLine>,
-    upload_dir: PathBuf,
+    upload_dir: Option<UploadDir>,
+    sending: Vec<Sending>,
     // ---- viewer ----
     host_id: String,
     vpc: Option<PeerConnection>,
     ctl: Option<DataChannel>,
-    files_q: Option<UnboundedSender<FileJob>>,
+    files_q: Option<UnboundedSender<Out>>,
     fch: Option<DataChannel>,
-    incoming: Option<Incoming>,
-    downloads: HashMap<String, PendingDl>,
+    flow: Arc<Flow>,
+    rx: Rx,
+    wants: VecDeque<Want>,
+    /// Where running downloads will be saved, by transfer, so two never get the same name.
+    dests: HashMap<u64, PathBuf>,
     pending_ice: Vec<IceCandidate>,
     joined: bool,
     host_seen: bool,
@@ -283,19 +374,6 @@ fn ice_servers(turn: &Option<Turn>) -> Vec<IceServer> {
     v
 }
 
-fn fmt_size(n: u64) -> String {
-    let u = ["B", "KB", "MB", "GB"];
-    let (mut f, mut i) = (n as f64, 0);
-    while f >= 1024.0 && i < 3 { f /= 1024.0; i += 1; }
-    if i == 0 { format!("{n} B") } else { format!("{f:.1} {}", u[i]) }
-}
-
-fn safe_file_name(name: &str) -> String {
-    let n: String = name.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let n = n.trim().trim_matches('.').to_string();
-    if n.is_empty() { "file".into() } else { n.chars().take(150).collect() }
-}
-
 impl Engine {
     fn new(sh: Arc<Shared>, rt: tokio::runtime::Handle, tx: UnboundedSender<Ev>, mode: &Mode) -> Engine {
         let factory = PeerConnectionFactory::default();
@@ -311,12 +389,12 @@ impl Engine {
         };
         Engine {
             sh, rt, tx, factory, ice: ice_servers(&turn), sig: None, is_host, my_name: String::new(), code: String::new(),
-            ended: false, next_xfer: 1, stats_prev: HashMap::new(),
+            ended: false, next_xfer: 1, stops: HashMap::new(), stats_prev: HashMap::new(),
             codec, gpu, cap_cfg: Arc::new(CaptureCfg::default()), encoder_name: Arc::new(Mutex::new(String::new())),
             video_src, audio_src, video_track, audio_track, viewers: HashMap::new(), quality: Quality::default(),
             vcap: None, acap: None, audio_choice: AudioChoice::None, files: HashMap::new(), history: Vec::new(),
-            upload_dir: std::env::temp_dir().join(format!("hq-screenshare-{}", std::process::id())),
-            host_id: String::new(), vpc: None, ctl: None, files_q: None, fch: None, incoming: None, downloads: HashMap::new(),
+            upload_dir: None, sending: Vec::new(),
+            host_id: String::new(), vpc: None, ctl: None, files_q: None, fch: None, flow: Arc::default(), rx: Rx::default(), wants: VecDeque::new(), dests: HashMap::new(),
             pending_ice: Vec::new(), joined: false, host_seen: false, _player: None,
         }
     }
@@ -335,22 +413,16 @@ impl Engine {
     }
     fn banner(&self, text: Option<String>) { self.sh.edit(|s| s.banner = text); }
 
-    fn new_xfer(&mut self, label: String, total: u64) -> u64 {
+    fn new_xfer(&mut self, label: String, total: u64, file: Option<String>) -> u64 {
         let id = self.next_xfer; self.next_xfer += 1;
-        self.sh.edit(|s| s.transfers.push(Transfer { id, label, done: 0, total, finished: None, finished_at: None }));
+        self.sh.edit(|s| s.transfers.push(Transfer { id, label, file, started: false, done: 0, total, rate: 0.0, mark: None, finished: None, finished_at: None }));
         id
     }
-    fn xfer_progress(&self, id: u64, done: u64) {
-        let mut st = self.sh.st.lock().unwrap();
-        if let Some(t) = st.transfers.iter_mut().find(|t| t.id == id) { t.done = done; }
-        drop(st);
-        (self.sh.repaint)();
+    fn xfer_edit(&self, id: u64, f: impl FnOnce(&mut Transfer)) {
+        self.sh.edit(|s| if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) { f(t) });
     }
-    fn xfer_finish(&self, id: u64, text: String) {
-        self.sh.edit(|s| if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
-            t.finished = Some(text); t.finished_at = Some(Instant::now()); t.done = t.total;
-        });
-    }
+    fn xfer_started(&self, id: u64) { self.xfer_edit(id, |t| { t.started = true; t.progress(0); }); }
+    fn xfer_finish(&self, id: u64, text: String) { self.xfer_edit(id, |t| t.finish(text)); }
 
     // ------------------------------------------------------------------ start
     async fn begin(&mut self, mode: Mode) {
@@ -397,13 +469,15 @@ impl Engine {
     fn shutdown(&mut self) {
         self.vcap = None;
         self.acap = None;
+        for s in self.stops.values() { s.store(files::CANCELLED, Ordering::Relaxed); }
         for v in self.viewers.values() { v.pc.close(); }
         self.viewers.clear();
+        self.wants.clear();
         if let Some(pc) = &self.vpc { pc.close(); }
         self.vpc = None;
         self._player = None;
         if let Some(sig) = &self.sig { sig.close(); }
-        let _ = std::fs::remove_dir_all(&self.upload_dir);
+        self.upload_dir = None; // deletes it
     }
 
     /// Returns false when the session is over.
@@ -419,15 +493,16 @@ impl Engine {
             Ev::Sig(e) => self.on_sig(e).await,
             Ev::Ice { peer, c } => {
                 let payload = json!({ "c": c.candidate(), "mid": c.sdp_mid(), "idx": c.sdp_mline_index() });
-                if let Some(sig) = &self.sig { sig.send(&peer, "ice", payload); }
+                if let Some(sig) = &self.sig { sig.send(&peer, "ice", payload.clone()); }
+                if let Some(v) = self.viewers.get_mut(&peer).filter(|v| !v.remote_set) { v.told.push(("ice", payload)); }
             }
             Ev::PcState { peer, s } => { trace(&format!("{} pc {:?}", self.is_host, s)); self.on_pc_state(peer, s) }
             Ev::ChOpen { peer, label } => { trace(&format!("{} open {label}", self.is_host)); self.on_ch_open(peer, label) }
             Ev::ChClosed { peer, label } => self.on_ch_closed(peer, label),
             Ev::Data { peer, label, binary, data } => self.on_data(peer, label, binary, data),
             Ev::ViewerChannel(ch) => { trace(&format!("viewer got channel {} state {:?}", ch.label(), ch.state())); self.attach_viewer_channel(ch) }
-            Ev::Xfer { id, done, .. } => self.xfer_progress(id, done),
-            Ev::XferDone { id, text } => self.xfer_finish(id, text),
+            Ev::Send { xfer, p } => self.on_send(xfer, p),
+            Ev::Saved { xfer, id, name, res } => { self.stops.remove(&xfer); self.saved(xfer, id, &name, res); }
             Ev::JoinRetry => if !self.is_host && !self.ended && self.vpc.is_none() {
                 if let Some(sig) = &self.sig { sig.send(&self.host_id, "join", json!({})); }
                 let tx = self.tx.clone();
@@ -461,7 +536,20 @@ impl Engine {
             Cmd::SetAudio(a) => { if self.vcap.is_some() { self.set_audio(a); } else { self.audio_choice = a; } }
             Cmd::Quality(q) => { self.quality = q; self.update_cap_cfg(); self.apply_quality_all(); }
             Cmd::ShareFiles(paths) => self.share_files(paths),
-            Cmd::Download { id, name, size, dest } => self.download(id, name, size, dest),
+            Cmd::Download { id, dest } => self.download(id, dest),
+            Cmd::DownloadAll { ids, dir } => {
+                {
+                    let st = self.sh.st.lock().unwrap();
+                    self.dests.retain(|x, _| st.transfers.iter().any(|t| t.id == *x && t.finished.is_none()));
+                }
+                for id in ids {
+                    let Some(name) = self.sh.st.lock().unwrap().files.iter().find(|f| f.id == id).map(|f| safe_file_name(&f.name)) else { continue };
+                    let dest = files::free_name(&dir, &name, |p| self.dests.values().any(|d| d.as_os_str().eq_ignore_ascii_case(p.as_os_str())));
+                    self.download(id, dest);
+                }
+            }
+            Cmd::Cancel(xfer) => self.cancel(xfer),
+            Cmd::Remove(ids) => if self.is_host { self.remove_files(ids) },
             Cmd::Leave => {}
         }
     }
@@ -494,7 +582,14 @@ impl Engine {
     async fn on_sig_msg(&mut self, src: String, kind: String, p: Value) {
         if self.is_host {
             match kind.as_str() {
-                "join" => if !self.viewers.contains_key(&src) && src.starts_with("v-") { self.host_add_viewer(src).await },
+                "join" => match self.viewers.get(&src) {
+                    None => if src.starts_with("v-") { self.host_add_viewer(src).await },
+                    // Still asking: the brokers can lose messages, so answer again.
+                    Some(v) if !v.remote_set => if let Some(sig) = &self.sig {
+                        for (kind, payload) in &v.told { sig.send(&src, kind, payload.clone()); }
+                    },
+                    _ => {}
+                },
                 "answer" => {
                     let Some(v) = self.viewers.get_mut(&src) else { return };
                     let Ok(desc) = SessionDescription::parse(p["sdp"].as_str().unwrap_or(""), SdpType::Answer) else { return };
@@ -530,7 +625,7 @@ impl Engine {
 
     // ------------------------------------------------------------------- host
     async fn host_add_viewer(&mut self, peer: String) {
-        if let Some(old) = self.viewers.remove(&peer) { old.pc.close(); }
+        if let Some(old) = self.viewers.remove(&peer) { old.pc.close(); self.end_incoming(old.incoming, "interrupted"); }
         let Ok(pc) = self.factory.create_peer_connection(self.rtc_config()) else { return };
         self.wire_pc(&pc, &peer);
         let ctl = match pc.create_data_channel("ctl", DataChannelInit::default()) { Ok(c) => c, Err(_) => return };
@@ -542,17 +637,20 @@ impl Engine {
         let Ok(at) = pc.add_transceiver(MediaStreamTrack::Audio(self.audio_track.clone()), init()) else { return };
         if self.gpu.is_some() { vt.sender().set_video_encoder_backend(VideoEncoderBackend::PreEncoded); }
         self.prefer_codec(&vt);
-        let files_q = spawn_file_sender(files.clone(), self.tx.clone());
+        let flow = Arc::new(Flow::default());
+        let files_q = self.spawn_sender(files.clone(), flow.clone());
         let viewer = Viewer {
-            name: None, pc: pc.clone(), ctl, vsender: vt.sender(), asender: at.sender(), incoming: None, files_q,
-            remote_set: false, pending_ice: Vec::new(),
+            name: None, pc: pc.clone(), ctl, vsender: vt.sender(), asender: at.sender(), incoming: None, fch: files, files_q, flow, rx: Rx::default(),
+            remote_set: false, told: Vec::new(), lost: None, pending_ice: Vec::new(),
         };
         self.viewers.insert(peer.clone(), viewer);
         match pc.create_offer(OfferOptions::default()).await {
             Ok(offer) => {
                 let sdp = tune_sdp(&offer.to_string());
                 if pc.set_local_description(offer).await.is_ok() {
-                    if let Some(sig) = &self.sig { sig.send(&peer, "offer", json!({ "sdp": sdp })); }
+                    let offer = json!({ "sdp": sdp });
+                    if let Some(sig) = &self.sig { sig.send(&peer, "offer", offer.clone()); }
+                    if let Some(v) = self.viewers.get_mut(&peer) { v.told.insert(0, ("offer", offer)); }
                 }
             }
             Err(e) => log::warn!("offer failed: {e:?}"),
@@ -601,10 +699,8 @@ impl Engine {
     fn on_pc_state(&mut self, peer: String, s: PeerConnectionState) {
         if self.is_host {
             match s {
-                PeerConnectionState::Failed => {
-                    let name = self.viewers.get(&peer).and_then(|v| v.name.clone());
-                    if let Some(n) = name { self.sys(format!("Video couldn't reach {n} (their network may be blocking it; a TURN relay can fix this).")); }
-                }
+                PeerConnectionState::Failed => if let Some(v) = self.viewers.get_mut(&peer) { v.lost.get_or_insert_with(Instant::now); },
+                PeerConnectionState::Connected => if let Some(v) = self.viewers.get_mut(&peer) { v.lost = None; },
                 PeerConnectionState::Closed => self.drop_viewer(&peer),
                 _ => {}
             }
@@ -624,7 +720,7 @@ impl Engine {
     fn on_ch_open(&mut self, _peer: String, label: String) {
         if self.is_host { return; }
         match label.as_str() {
-            "ctl" => if let Some(ctl) = &self.ctl { send_ctl(ctl, &Ctl::Hello { name: self.my_name.clone() }); },
+            "ctl" => if let Some(ctl) = &self.ctl { send_ctl(ctl, &Ctl::Hello { name: self.my_name.clone(), files: FILES_LEVEL }); },
             "files" => self.sh.edit(|s| s.files_ready = true),
             _ => {}
         }
@@ -634,23 +730,21 @@ impl Engine {
         if self.is_host {
             if label == "ctl" { self.drop_viewer(&peer); }
             if label == "files" {
-                if let Some(inc) = self.viewers.get_mut(&peer).and_then(|v| v.incoming.take()) {
-                    self.xfer_finish(inc.xfer, format!("{}: transfer interrupted", inc.name));
-                    let _ = std::fs::remove_file(&inc.path);
-                }
+                let inc = self.viewers.get_mut(&peer).and_then(|v| v.incoming.take());
+                self.end_incoming(inc, "interrupted");
             }
         } else if label == "ctl" {
             self.room_ended("The host ended the room or lost connection.");
         } else if label == "files" {
             self.sh.edit(|s| s.files_ready = false);
-            if let Some(inc) = self.incoming.take() { self.xfer_finish(inc.xfer, format!("{}: download interrupted", inc.name)); }
+            for w in std::mem::take(&mut self.wants) { if !w.dropped { self.xfer_finish(w.xfer, format!("{}: download interrupted", w.name)); } }
         }
     }
 
     fn drop_viewer(&mut self, peer: &str) {
         let Some(v) = self.viewers.remove(peer) else { return };
         v.pc.close();
-        if let Some(inc) = v.incoming { let _ = std::fs::remove_file(&inc.path); self.xfer_finish(inc.xfer, format!("{}: upload interrupted", inc.name)); }
+        self.end_incoming(v.incoming, "interrupted");
         if let Some(n) = v.name { if !self.ended { self.sys(format!("{n} left.")); self.roster(); } }
     }
 
@@ -689,11 +783,18 @@ impl Engine {
 
     fn host_ctl(&mut self, peer: String, m: Ctl) {
         match m {
-            Ctl::Hello { name } => {
+            Ctl::Hello { name, files } => {
                 if self.viewers.get(&peer).map(|v| v.name.is_some()).unwrap_or(true) { return; }
                 let name = self.unique_name(clean_name(&name));
-                let welcome = Ctl::Welcome { name: name.clone(), host: self.my_name.clone(), sharing: self.vcap.is_some(), history: self.history.clone() };
-                if let Some(v) = self.viewers.get_mut(&peer) { v.name = Some(name.clone()); send_ctl(&v.ctl, &welcome); }
+                let welcome = Ctl::Welcome { name: name.clone(), host: self.my_name.clone(), sharing: self.vcap.is_some(), history: self.history.clone(), files: FILES_LEVEL };
+                if let Some(v) = self.viewers.get_mut(&peer) { 
+                    v.name = Some(name.clone());
+                    v.flow.acks.store(files > 0, Ordering::Relaxed);
+                    send_ctl(&v.ctl, &welcome);
+                    // The chat history is limited, so older files are only in this list.
+                    let st = self.sh.st.lock().unwrap();
+                    for list in st.files.chunks(100) { send_ctl(&v.ctl, &Ctl::Files { list: list.to_vec() }); }
+                }
                 self.sys(format!("{name} joined."));
                 self.roster();
                 self.apply_quality(&peer);
@@ -812,9 +913,9 @@ impl Engine {
         self.wire_channel(&ch, &host);
         let open = ch.state() == DataChannelState::Open;
         match ch.label().as_str() {
-            "ctl" => { self.ctl = Some(ch.clone()); if open { send_ctl(&ch, &Ctl::Hello { name: self.my_name.clone() }); } }
+            "ctl" => { self.ctl = Some(ch.clone()); if open { send_ctl(&ch, &Ctl::Hello { name: self.my_name.clone(), files: FILES_LEVEL }); } }
             "files" => {
-                self.files_q = Some(spawn_file_sender(ch.clone(), self.tx.clone()));
+                self.files_q = Some(self.spawn_sender(ch.clone(), self.flow.clone()));
                 self.fch = Some(ch);
                 if open { self.sh.edit(|s| s.files_ready = true); }
             }
@@ -824,16 +925,34 @@ impl Engine {
 
     fn viewer_ctl(&mut self, m: Ctl) {
         match m {
-            Ctl::Welcome { name, host, sharing, history } => {
+            Ctl::Welcome { name, host, sharing, history, files } => {
+                self.flow.acks.store(files > 0, Ordering::Relaxed);
                 self.joined = true;
                 self.my_name = name.clone();
                 let code = self.code.clone();
                 self.sh.edit(|s| {
                     s.my_name = name; s.host_name = host; s.code = code; s.phase = Phase::InRoom;
-                    s.remote_sharing = sharing; s.lines = history; s.status = "Connected".into(); s.tone = Tone::Ok;
+                    s.remote_sharing = sharing;
+                    for f in history.iter().filter_map(ChatLine::entry) { s.add_file(f); }
+                    s.lines = history; s.status = "Connected".into(); s.tone = Tone::Ok;
                 });
             }
-            Ctl::Line { line } => self.sh.edit(|s| { s.lines.push(line); if s.lines.len() > 1000 { s.lines.remove(0); } }),
+            Ctl::Files { list } => self.sh.edit(|s| {
+                let newer = std::mem::take(&mut s.files);
+                let known: Vec<String> = list.iter().map(|f| f.id.clone()).collect();
+                let at = newer.iter().position(|f| known.contains(&f.id)).unwrap_or(newer.len());
+                let (before, after) = newer.split_at(at);
+                for f in before.iter().cloned().chain(list).chain(after.iter().cloned()) { s.add_file(f); }
+            }),
+            Ctl::Gone { ids } => {
+                for w in self.wants.iter_mut().filter(|w| !w.dropped && ids.contains(&w.id)) {
+                    (w.dropped, w.part) = (true, None);
+                    let (x, t) = (w.xfer, format!("{}: the host removed this file", w.name));
+                    self.sh.edit(|s| if let Some(r) = s.transfers.iter_mut().find(|r| r.id == x) { r.finish(t) });
+                }
+                self.sh.edit(|s| s.drop_files(&ids));
+            }
+            Ctl::Line { line } => self.sh.edit(|s| { if let Some(f) = line.entry() { s.add_file(f); } s.lines.push(line); if s.lines.len() > 1000 { s.lines.remove(0); } }),
             Ctl::Roster { names, host } => self.sh.edit(|s| { s.viewers = names.len().saturating_sub(1); s.roster = names; s.host_name = host; }),
             Ctl::Share { on } => self.sh.edit(|s| s.remote_sharing = on),
             Ctl::End => self.room_ended("The host ended the room."),
@@ -848,7 +967,9 @@ impl Engine {
         self.sh.edit(|s| {
             s.remote_sharing = false; s.status = "Room ended".into(); s.tone = Tone::Bad; s.banner = Some(t.clone());
             s.lines.push(ChatLine::system(t)); s.files_ready = false;
+            for x in &mut s.transfers { x.finish("Transfer interrupted: the room ended".into()); }
         });
+        self.wants.clear();
         if let Some(pc) = &self.vpc { pc.close(); }
         self._player = None;
     }
@@ -867,137 +988,289 @@ impl Engine {
     }
 
     fn on_chunk(&mut self, peer: &str, data: &[u8]) {
-        let tx = self.tx.clone();
-        let inc = if self.is_host { self.viewers.get_mut(peer).and_then(|v| v.incoming.as_mut()) } else { self.incoming.as_mut() };
-        let Some(inc) = inc else { return };
-        inc.got += data.len() as u64;
-        if inc.got > inc.size || inc.file.write_all(data).is_err() {
-            let (x, n) = (inc.xfer, inc.name.clone());
-            if self.is_host { if let Some(v) = self.viewers.get_mut(peer) { v.incoming = None; } } else { self.incoming = None; }
-            let _ = tx.send(Ev::XferDone { id: x, text: format!("{n}: transfer failed") });
+        if self.is_host {
+            let Some(v) = self.viewers.get_mut(peer) else { return };
+            v.rx.add(data.len(), &v.fch);
+            let Some(inc) = v.incoming.as_mut() else { return };
+            match inc.part.write(data) {
+                Ok(()) => if let Some(got) = inc.part.news() { let x = inc.xfer; self.xfer_edit(x, |t| t.progress(got)); },
+                Err(e) => self.stop_upload(peer, &e),
+            }
             return;
         }
-        let _ = tx.send(Ev::Xfer { id: inc.xfer, done: inc.got, total: inc.size });
+        let Some(fch) = &self.fch else { return };
+        self.rx.add(data.len(), fch);
+        let Some(w) = self.wants.front_mut() else { return };
+        let Some(part) = w.part.as_mut() else { return };
+        match part.write(data) {
+            Ok(()) => if let Some(got) = part.news() { let x = w.xfer; self.xfer_edit(x, |t| t.progress(got)); },
+            Err(e) => { let x = w.xfer; self.drop_want(x, &e); }
+        }
     }
 
+    fn spawn_sender(&self, ch: DataChannel, flow: Arc<Flow>) -> UnboundedSender<Out> {
+        let tx = self.tx.clone();
+        files::spawn_sender(ch, flow, move |xfer, p| { let _ = tx.send(Ev::Send { xfer, p }); })
+    }
+
+    /// Progress of something this side sends: a viewer's upload, or a download the host serves.
+    fn on_send(&mut self, xfer: u64, p: Progress) {
+        match p {
+            Progress::Started => self.xfer_started(xfer),
+            Progress::At(done) => self.xfer_edit(xfer, |t| t.progress(done)),
+            Progress::Done(res) => {
+                self.sending.retain(|s| s.xfer != xfer);
+                let n = self.sending.len();
+                self.sh.edit(|s| s.sending = n);
+                if self.stops.remove(&xfer).is_some() {
+                    self.xfer_finish(xfer, match res { Ok(()) => "Upload finished".into(), Err(e) => format!("Upload stopped: {e}") });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ files, host
     fn host_file_ctl(&mut self, peer: String, m: FileCtl) {
         match m {
             FileCtl::Up { name, size } => {
-                let Some(vname) = self.viewers.get(&peer).and_then(|v| v.name.clone()) else { return };
-                let name: String = safe_file_name(&name);
-                if size > MAX_FILE {
-                    if let Some(v) = self.viewers.get(&peer) { let _ = v.files_q.send(FileJob::err(None, format!("{name} is too big (max {}).", fmt_size(MAX_FILE)))); }
-                    return;
+                let Some(v) = self.viewers.get_mut(&peer) else { return };
+                v.rx.begin();
+                let vname = v.name.clone().unwrap_or_default();
+                let old = v.incoming.take();
+                self.end_incoming(old, "interrupted");
+                let name = safe_file_name(&name);
+                match self.accept_upload(&name, size) {
+                    Ok(part) => {
+                        let xfer = self.new_xfer(format!("Receiving {name} from {vname}"), size, None);
+                        self.xfer_started(xfer);
+                        if let Some(v) = self.viewers.get_mut(&peer) { v.incoming = Some(Incoming { name, part, xfer }); }
+                        self.storage();
+                    }
+                    Err(e) => self.refuse_upload(&peer, format!("{name} wasn't uploaded: {e}")),
                 }
-                let _ = std::fs::create_dir_all(&self.upload_dir);
-                let path = self.upload_dir.join(format!("{}-{}", fastrand::u64(..), name));
-                let Ok(file) = std::fs::File::create(&path) else { return };
-                let xfer = self.new_xfer(format!("Receiving {name} from {vname}"), size);
-                if let Some(v) = self.viewers.get_mut(&peer) { v.incoming = Some(Incoming { id: None, name, size, got: 0, file, path, xfer }); }
             }
             FileCtl::UpEnd => {
                 let Some(v) = self.viewers.get_mut(&peer) else { return };
+                v.rx.tell(&v.fch);
                 let Some(inc) = v.incoming.take() else { return };
                 let from = v.name.clone().unwrap_or_default();
-                drop(inc.file);
-                if inc.got != inc.size {
-                    let _ = std::fs::remove_file(&inc.path);
-                    self.xfer_finish(inc.xfer, format!("{}: incomplete, discarded", inc.name));
-                    return;
+                let size = inc.part.got();
+                match inc.part.finish() {
+                    Ok(path) => {
+                        self.xfer_finish(inc.xfer, format!("Received {}", inc.name));
+                        self.add_host_file(HostFile { name: inc.name, size, path, stored: true }, from);
+                    }
+                    Err(_) => self.xfer_finish(inc.xfer, format!("{}: upload stopped, deleted", inc.name)),
                 }
-                self.xfer_finish(inc.xfer, format!("Received {}", inc.name));
-                self.add_host_file(inc.name, inc.size, inc.path, from, false);
+                self.storage();
             }
             FileCtl::Get { id } => {
                 let Some(v) = self.viewers.get(&peer) else { return };
-                match self.files.get(&id) {
-                    Some(f) => { let _ = v.files_q.send(FileJob {
-                        path: f.path.clone(),
-                        head: serde_json::to_string(&FileCtl::File { id: id.clone(), size: f.size }).unwrap(),
-                        tail: serde_json::to_string(&FileCtl::FileEnd { id }).unwrap(),
-                        xfer: 0, done_text: String::new(),
-                    }); }
-                    None => { let _ = v.files_q.send(FileJob::err(Some(id), "That file is no longer available.".into())); }
-                }
+                let Some(f) = self.files.get(&id) else {
+                    let _ = v.files_q.send(Out::Msg(FileCtl::Err { id: Some(id), text: "That file is no longer available.".into() }));
+                    return;
+                };
+                let (xfer, stop) = (self.next_xfer, Stop::default());
+                self.next_xfer += 1;
+                let _ = v.files_q.send(Out::File(FileJob { id: Some(id.clone()), name: f.name.clone(), path: f.path.clone(), size: f.size, xfer, stop: stop.clone() }));
+                self.sending.push(Sending { xfer, peer, id, stop });
+                let n = self.sending.len();
+                self.sh.edit(|s| s.sending = n);
             }
+            FileCtl::Cancel { id } => for s in self.sending.iter().filter(|s| s.peer == peer && s.id == id) { s.stop.store(files::CANCELLED, Ordering::Relaxed); },
+            FileCtl::Ack { seq, got } => if let Some(v) = self.viewers.get(&peer) { v.flow.ack(seq, got); },
             _ => {}
         }
     }
 
-    fn add_host_file(&mut self, name: String, size: u64, path: PathBuf, from: String, host: bool) {
-        let id = format!("{:x}{}", now_ms(), gen_code());
-        self.files.insert(id.clone(), HostFile { name: name.clone(), size, path });
-        self.post(ChatLine { kind: LineKind::File, from, text: String::new(), ts: now_ms(), host, file: Some(FileInfo { id, name, size }) });
+    fn accept_upload(&mut self, name: &str, size: u64) -> Result<Part, String> {
+        if self.upload_dir.is_none() { self.upload_dir = Some(UploadDir::create().map_err(|_| "the host's PC couldn't store it")?); }
+        let dir = &self.upload_dir.as_ref().unwrap().path;
+        // Room for the uploads already on their way counts as taken.
+        let coming: u64 = self.sh.st.lock().unwrap().transfers.iter()
+            .filter(|t| t.finished.is_none() && self.viewers.values().any(|v| v.incoming.as_ref().is_some_and(|i| i.xfer == t.id)))
+            .map(|t| t.total.saturating_sub(t.done)).sum();
+        if files::free_space(dir).is_some_and(|f| f < size.saturating_add(coming).saturating_add(files::KEEP_FREE)) {
+            return Err("the host's drive is too full".into());
+        }
+        Part::create(&dir.join(format!("{:016x}-{name}", fastrand::u64(..))), size).map_err(|_| "the host's PC couldn't store it".into())
     }
 
+    /// Tells a viewer to stop the upload it is sending now.
+    fn refuse_upload(&self, peer: &str, text: String) {
+        let Some(v) = self.viewers.get(peer) else { return };
+        send_msg(&v.fch, &if v.flow.acks.load(Ordering::Relaxed) { FileCtl::UpStop { seq: v.rx.seq, text } } else { FileCtl::Err { id: None, text } });
+    }
+    fn stop_upload(&mut self, peer: &str, why: &str) {
+        let Some(inc) = self.viewers.get_mut(peer).and_then(|v| v.incoming.take()) else { return };
+        self.refuse_upload(peer, format!("Upload of {} stopped: {why}", inc.name));
+        self.end_incoming(Some(inc), &format!("stopped, {why}"));
+    }
+    fn end_incoming(&mut self, inc: Option<Incoming>, why: &str) {
+        let Some(inc) = inc else { return };
+        self.xfer_finish(inc.xfer, format!("{}: upload {why}", inc.name));
+        drop(inc);
+        self.storage();
+    }
+
+    /// Updates what the host sees about the space uploads take.
+    fn storage(&self) {
+        let stored = self.files.values().filter(|f| f.stored).map(|f| f.size);
+        let coming = self.viewers.values().filter_map(|v| v.incoming.as_ref()).map(|i| i.part.got());
+        let (bytes, count) = stored.chain(coming).fold((0, 0), |(b, n), x| (b + x, n + 1));
+        let free = files::free_space(&std::env::temp_dir());
+        self.sh.edit(|s| (s.uploads_bytes, s.uploads_count, s.disk_free) = (bytes, count, free));
+    }
+
+    fn add_host_file(&mut self, f: HostFile, from: String) {
+        let id = format!("{:x}{}", now_ms(), gen_code());
+        let (name, size, host) = (f.name.clone(), f.size, !f.stored);
+        self.files.insert(id.clone(), f);
+        let line = ChatLine { kind: LineKind::File, from, text: String::new(), ts: now_ms(), host, file: Some(FileInfo { id, name, size }) };
+        let entry = line.entry();
+        self.sh.edit(|s| if let Some(e) = entry { s.add_file(e) });
+        self.post(line);
+    }
+
+    fn remove_files(&mut self, ids: Vec<String>) {
+        for id in &ids {
+            let Some(f) = self.files.remove(id) else { continue };
+            for s in self.sending.iter().filter(|s| s.id == *id) { s.stop.store(files::REMOVED, Ordering::Relaxed); }
+            if f.stored {
+                if let Err(e) = std::fs::remove_file(&f.path) { self.banner(Some(format!("Couldn't delete {}: {e}. It is deleted when the room ends.", f.name))); }
+            }
+        }
+        for l in &mut self.history { if l.file.as_ref().is_some_and(|f| ids.contains(&f.id)) { l.file_gone(); } }
+        self.sh.edit(|s| s.drop_files(&ids));
+        for part in ids.chunks(500) { self.broadcast(&Ctl::Gone { ids: part.to_vec() }); }
+        self.storage();
+    }
+
+    // ---------------------------------------------------------- files, viewer
     fn viewer_file_ctl(&mut self, m: FileCtl) {
         match m {
             FileCtl::File { id, size } => {
-                let Some(dl) = self.downloads.get(&id) else { return };
-                match std::fs::File::create(&dl.dest) {
-                    Ok(file) => self.incoming = Some(Incoming { id: Some(id), name: dl.name.clone(), size, got: 0, file, path: dl.dest.clone(), xfer: dl.xfer }),
-                    Err(e) => { let x = dl.xfer; self.xfer_finish(x, format!("Couldn't save: {e}")); }
+                self.rx.begin();
+                // 0.3.0 hosts don't answer when they can't read a file, so skip to this one.
+                let Some(n) = self.wants.iter().position(|w| w.id == id && !w.started) else { return };
+                for w in self.wants.drain(..n) { if !w.dropped { self.sh.edit(|s| if let Some(t) = s.transfers.iter_mut().find(|t| t.id == w.xfer) { t.finish(format!("{}: download failed", w.name)) }); } }
+                let w = &mut self.wants[0];
+                w.started = true;
+                if w.dropped { return; }
+                let xfer = w.xfer;
+                match Part::create(&w.dest, size) {
+                    Ok(p) => { w.part = Some(p); self.xfer_started(xfer); }
+                    Err(e) => self.drop_want(xfer, &format!("couldn't save there ({e})")),
                 }
             }
             FileCtl::FileEnd { id } => {
-                let Some(inc) = self.incoming.take() else { return };
-                self.downloads.remove(&id);
-                drop(inc.file);
-                if inc.got != inc.size { self.xfer_finish(inc.xfer, format!("{}: incomplete download", inc.name)); let _ = std::fs::remove_file(&inc.path); }
-                else { self.xfer_finish(inc.xfer, format!("Saved {} to {}", inc.name, inc.path.display())); }
+                if let Some(fch) = &self.fch { self.rx.tell(fch); }
+                if !self.wants.front().is_some_and(|w| w.id == id && (w.started || w.dropped)) { return; }
+                let w = self.wants.pop_front().unwrap();
+                if let Some(p) = w.part { let r = p.finish(); self.saved(w.xfer, w.id, &w.name, r); }
             }
-            FileCtl::Err { id, text } => {
-                if let Some(dl) = id.and_then(|i| self.downloads.remove(&i)) { self.xfer_finish(dl.xfer, "Download failed".into()); }
+            FileCtl::Err { id: Some(id), text } => {
+                if !self.wants.front().is_some_and(|w| w.id == id) { return; }
+                let w = self.wants.pop_front().unwrap();
+                if w.dropped { return; }
+                self.xfer_finish(w.xfer, format!("{}: download failed", w.name));
                 self.banner(Some(text));
             }
+            FileCtl::Err { id: None, text } => self.banner(Some(text)),
+            FileCtl::UpStop { seq, text } => { self.flow.refuse(seq); self.banner(Some(text)); }
+            FileCtl::Ack { seq, got } => self.flow.ack(seq, got),
             _ => {}
         }
     }
 
+    /// Gives up on a download. Its place in line stays until the host answers it.
+    fn drop_want(&mut self, xfer: u64, why: &str) {
+        let Some(w) = self.wants.iter_mut().find(|w| w.xfer == xfer && !w.dropped) else { return };
+        (w.dropped, w.part) = (true, None);
+        let (id, text) = (w.id.clone(), format!("{}: download {why}", w.name));
+        if let Some(fch) = &self.fch { send_msg(fch, &FileCtl::Cancel { id }); }
+        self.xfer_finish(xfer, text);
+    }
+
+    // ------------------------------------------------------------- files, both
     fn share_files(&mut self, paths: Vec<PathBuf>) {
         if self.ended { return; }
         for path in paths {
             let Ok(meta) = std::fs::metadata(&path) else { continue };
-            if !meta.is_file() { continue; }
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+            if meta.is_dir() { self.banner(Some(format!("{name} is a folder. Zip it first, then share the zip."))); continue; }
             let size = meta.len();
-            if size > MAX_FILE { self.banner(Some(format!("{name} is too big (max {}).", fmt_size(MAX_FILE)))); continue; }
             if self.is_host {
                 let me = self.my_name.clone();
-                self.add_host_file(name, size, path, me, true);
+                self.add_host_file(HostFile { name, size, path, stored: false }, me);
                 continue;
             }
             let Some(q) = self.files_q.clone().filter(|_| self.sh.st.lock().unwrap().files_ready) else {
                 self.banner(Some("File transfer isn't connected yet (it connects together with the video). Try again in a moment.".into()));
                 return;
             };
-            let xfer = self.new_xfer(format!("Uploading {name} ({})", fmt_size(size)), size);
-            let _ = q.send(FileJob {
-                path,
-                head: serde_json::to_string(&FileCtl::Up { name: name.clone(), size }).unwrap(),
-                tail: serde_json::to_string(&FileCtl::UpEnd).unwrap(),
-                xfer, done_text: format!("Sent {name} to the room"),
-            });
+            if size > OLD_MAX_FILE && !self.flow.acks.load(Ordering::Relaxed) {
+                self.banner(Some(format!("{name} is over {}. The host needs to update HQ ScreenShare to receive it.", fmt_size(OLD_MAX_FILE))));
+                continue;
+            }
+            let xfer = self.new_xfer(format!("Uploading {name}"), size, None);
+            let stop = Stop::default();
+            self.stops.insert(xfer, stop.clone());
+            let _ = q.send(Out::File(FileJob { id: None, name, path, size, xfer, stop }));
         }
     }
 
-    fn download(&mut self, id: String, name: String, size: u64, dest: PathBuf) {
-        if self.is_host {
-            if let Some(f) = self.files.get(&id) {
-                let res = std::fs::copy(&f.path, &dest);
-                let xfer = self.new_xfer(format!("Saving {name}"), size);
-                self.xfer_finish(xfer, match res { Ok(_) => format!("Saved {name} to {}", dest.display()), Err(e) => format!("Couldn't save: {e}") });
-            }
+    fn download(&mut self, id: String, dest: PathBuf) {
+        let (entry, running) = {
+            let s = self.sh.st.lock().unwrap();
+            (s.files.iter().find(|f| f.id == id).cloned(), s.transfers.iter().any(|t| t.finished.is_none() && t.file.as_ref() == Some(&id)))
+        };
+        let Some(FileEntry { name, size, .. }) = entry else { self.banner(Some("That file is no longer available.".into())); return };
+        if running { return; }
+        let waiting: u64 = self.wants.iter().filter(|w| !w.dropped && w.dest.components().next() == dest.components().next())
+            .map(|w| w.size - w.part.as_ref().map(|p| p.got()).unwrap_or(0).min(w.size)).sum();
+        if dest.parent().and_then(files::free_space).is_some_and(|f| f < size.saturating_add(waiting)) {
+            self.banner(Some(format!("Not enough free space there for {name} ({}).", fmt_size(size))));
             return;
         }
-        if self.downloads.contains_key(&id) { return; }
+        if self.is_host {
+            let Some(from) = self.files.get(&id).map(|f| f.path.clone()) else { return };
+            if from == dest { return; }
+            let xfer = self.new_xfer(format!("Saving {name}"), size, Some(id.clone()));
+            let (tx, stop) = (self.tx.clone(), Stop::default());
+            self.stops.insert(xfer, stop.clone());
+            self.dests.insert(xfer, dest.clone());
+            self.rt.spawn_blocking(move || {
+                let res = files::copy_file(&from, &dest, size, &stop, |p| { let _ = tx.send(Ev::Send { xfer, p }); });
+                let _ = tx.send(Ev::Saved { xfer, id, name, res });
+            });
+            return;
+        }
         let Some(fch) = self.fch.clone().filter(|_| self.sh.st.lock().unwrap().files_ready) else {
             self.banner(Some("File transfer isn't connected yet. Try again in a moment.".into()));
             return;
         };
-        let xfer = self.new_xfer(format!("Downloading {name} ({})", fmt_size(size)), size);
-        self.downloads.insert(id.clone(), PendingDl { name, dest, xfer });
-        let _ = fch.send(serde_json::to_string(&FileCtl::Get { id }).unwrap().as_bytes(), false);
+        let xfer = self.new_xfer(format!("Downloading {name}"), size, Some(id.clone()));
+        self.dests.insert(xfer, dest.clone());
+        send_msg(&fch, &FileCtl::Get { id: id.clone() });
+        self.wants.push_back(Want { id, name, size, dest, xfer, part: None, started: false, dropped: false });
+    }
+
+    fn saved(&mut self, xfer: u64, id: String, name: &str, res: Result<PathBuf, String>) {
+        match res {
+            Ok(p) => {
+                self.xfer_finish(xfer, format!("Saved {}", p.display()));
+                self.sh.edit(|s| { s.saved.insert(id, p); });
+            }
+            Err(e) => self.xfer_finish(xfer, format!("{name}: not saved, {e}")),
+        }
+    }
+
+    fn cancel(&mut self, xfer: u64) {
+        if let Some(s) = self.stops.get(&xfer) { s.store(files::CANCELLED, Ordering::Relaxed); return; }
+        self.drop_want(xfer, "cancelled");
+        let peer = self.viewers.iter().find(|(_, v)| v.incoming.as_ref().is_some_and(|i| i.xfer == xfer)).map(|(p, _)| p.clone());
+        if let Some(p) = peer { self.stop_upload(&p, "the host cancelled it"); }
     }
 
     // ------------------------------------------------------------------ stats
@@ -1005,6 +1278,13 @@ impl Engine {
         // expire finished transfer rows
         self.sh.edit(|s| s.transfers.retain(|t| t.finished_at.map(|f| f.elapsed() < Duration::from_secs(6)).unwrap_or(true)));
         if self.is_host {
+            self.storage();
+            // Gone without a goodbye (crash, network): don't keep them in the room or their upload half done.
+            let gone: Vec<String> = self.viewers.iter().filter(|(_, v)| v.lost.is_some_and(|t| t.elapsed() > Duration::from_secs(20))).map(|(p, _)| p.clone()).collect();
+            for p in gone {
+                if let Some(n) = self.viewers.get(&p).and_then(|v| v.name.clone()) { self.sys(format!("{n} lost the connection.")); }
+                self.drop_viewer(&p);
+            }
             if let Some(c) = &self.vcap {
                 if c.ended.load(Ordering::Relaxed) {
                     let err = c.error.lock().unwrap().clone();
@@ -1073,12 +1353,6 @@ impl Engine {
     }
 }
 
-impl FileJob {
-    fn err(id: Option<String>, text: String) -> FileJob {
-        FileJob { path: PathBuf::new(), head: serde_json::to_string(&FileCtl::Err { id, text }).unwrap(), tail: String::new(), xfer: 0, done_text: String::new() }
-    }
-}
-
 fn send_ctl(ch: &DataChannel, m: &Ctl) {
     if ch.state() == DataChannelState::Open {
         if let Ok(s) = serde_json::to_string(m) { let _ = ch.send(s.as_bytes(), false); }
@@ -1087,48 +1361,6 @@ fn send_ctl(ch: &DataChannel, m: &Ctl) {
 
 fn parse_ice(p: &Value) -> Option<IceCandidate> {
     IceCandidate::parse(p["mid"].as_str().unwrap_or("0"), p["idx"].as_i64().unwrap_or(0) as i32, p["c"].as_str()?).ok()
-}
-
-/// One worker per files channel so transfers in one direction never interleave.
-fn spawn_file_sender(ch: DataChannel, tx: UnboundedSender<Ev>) -> UnboundedSender<FileJob> {
-    let (q_tx, mut q_rx) = unbounded_channel::<FileJob>();
-    tokio::spawn(async move {
-        while let Some(job) = q_rx.recv().await {
-            if job.path.as_os_str().is_empty() { let _ = ch.send(job.head.as_bytes(), false); continue; }
-            let res = send_file(&ch, &job, &tx).await;
-            if job.xfer != 0 {
-                let text = match res { Ok(()) => job.done_text.clone(), Err(e) => format!("Upload failed: {e}") };
-                let _ = tx.send(Ev::XferDone { id: job.xfer, text });
-            }
-        }
-    });
-    q_tx
-}
-
-async fn send_file(ch: &DataChannel, job: &FileJob, tx: &UnboundedSender<Ev>) -> anyhow::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut f = tokio::fs::File::open(&job.path).await?;
-    let total = f.metadata().await?.len();
-    let open = |ch: &DataChannel| ch.state() == DataChannelState::Open;
-    if !open(ch) { anyhow::bail!("connection closed"); }
-    ch.send(job.head.as_bytes(), false).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut done = 0u64;
-    let mut last_report = Instant::now();
-    loop {
-        let n = f.read(&mut buf).await?;
-        if n == 0 { break; }
-        while open(ch) && ch.buffered_amount() > 8 * 1024 * 1024 { tokio::time::sleep(Duration::from_millis(5)).await; }
-        if !open(ch) { anyhow::bail!("connection closed"); }
-        ch.send(&buf[..n], true).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        done += n as u64;
-        if job.xfer != 0 && last_report.elapsed() > Duration::from_millis(150) {
-            last_report = Instant::now();
-            let _ = tx.send(Ev::Xfer { id: job.xfer, done, total });
-        }
-    }
-    ch.send(job.tail.as_bytes(), false).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(())
 }
 
 /// Viewer: decode loop -> RGBA frame for the UI.

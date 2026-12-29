@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"] // no console window
 mod app;
 mod audio;
+mod files;
 mod hdr;
 mod hwenc;
 mod playback;
@@ -23,14 +24,15 @@ fn main() -> eframe::Result {
         Some("--cpubench") => { print!("{}", selftest::cpu_bench()); return Ok(()); }
         _ => {}
     }
-    if std::env::args().any(|a| a == "--selftest") {
-        let report = selftest::run();
+    if std::env::args().any(|a| a == "--selftest" || a == "--filetest") {
+        let report = if args[1] == "--filetest" { selftest::run_files() } else { selftest::run() };
         let path = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("selftest.txt")));
         if let Some(p) = path { let _ = std::fs::write(p, &report); }
         print!("{report}");
         std::process::exit(if report.contains("ALL PASSED") { 0 } else { 1 });
     }
     update::clean_up();
+    std::thread::spawn(files::clean_up);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("HQ ScreenShare")

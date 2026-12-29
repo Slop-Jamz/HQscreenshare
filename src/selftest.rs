@@ -214,6 +214,158 @@ pub fn cpu_bench() -> String {
     r
 }
 
+type Tx = tokio::sync::mpsc::UnboundedSender<Cmd>;
+
+/// This process's upload folders.
+fn upload_dirs() -> Vec<std::path::PathBuf> {
+    let mine = format!("hq-screenshare-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|d| d.file_name().to_string_lossy().starts_with(&mine)).map(|d| d.path()).collect()
+}
+/// Files in there, apart from the lock.
+fn stored() -> usize { upload_dirs().iter().filter_map(|d| std::fs::read_dir(d).ok()).map(|d| d.count() - 1).sum() }
+fn parts(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).unwrap().flatten().filter(|d| d.file_name().to_string_lossy().ends_with(".part")).count()
+}
+
+fn file_checks(out: &mut String, check: Check, rt: &tokio::runtime::Handle, htx: &Tx, vtx: &Tx, h: &Shared, v: &Shared) -> std::path::PathBuf {
+    const BIG: usize = 200 << 20;
+    let dir = std::env::temp_dir().join(format!("hqss-selftest-{}", std::process::id()));
+    let (up, own, all) = (dir.join("viewer"), dir.join("host"), dir.join("all"));
+    for d in [&up, &own, &all] { let _ = std::fs::create_dir_all(d); }
+    let bytes = |n: usize, k: usize| -> Vec<u8> { (0..n).map(|i| (i * 7 % 251 + k) as u8).collect() };
+    let small = bytes((6 << 20) + 123, 0);
+    let big = bytes(BIG, 1);
+    let same = |p: &std::path::Path, d: &[u8]| std::fs::read(p).map(|x| x == d).unwrap_or(false);
+    let find = |s: &Shared, n: &str| s.st.lock().unwrap().files.iter().find(|f| f.name == n).cloned();
+    // a running transfer that has moved some data
+    let moving = |s: &Shared, label: &str| s.st.lock().unwrap().transfers.iter().find(|t| t.finished.is_none() && t.done > 0 && t.label.starts_with(label)).map(|t| t.id);
+    let uploads = || { let s = h.st.lock().unwrap(); (s.uploads_count, s.uploads_bytes) };
+
+    let ok = wait(20, || v.st.lock().unwrap().files_ready);
+    check(out, "viewer file channel ready", ok, String::new());
+    std::fs::write(up.join("upload test.bin"), &small).unwrap();
+    std::fs::write(up.join("empty.txt"), b"").unwrap();
+    let t0 = Instant::now();
+    vtx.send(Cmd::ShareFiles(vec![up.join("upload test.bin"), up.join("empty.txt")])).unwrap();
+    let ok = wait(60, || find(v, "upload test.bin").is_some() && find(v, "empty.txt").is_some());
+    check(out, "viewer uploads appear in the file list", ok, format!("{:.1}s", t0.elapsed().as_secs_f64()));
+    let ok = wait(5, || uploads() == (2, small.len() as u64)) && stored() == 2;
+    check(out, "host sees the space uploads take", ok, format!("{:?}", uploads()));
+    let Some(f) = find(v, "upload test.bin") else { return dir };
+    let dest = dir.join("downloaded.bin");
+    let t0 = Instant::now();
+    vtx.send(Cmd::Download { id: f.id.clone(), dest: dest.clone() }).unwrap();
+    let ok = wait(60, || same(&dest, &small));
+    check(out, "download matches the uploaded bytes", ok, format!("{} in {:.1}s", f.size, t0.elapsed().as_secs_f64()));
+    let hdest = dir.join("host-saved.bin");
+    htx.send(Cmd::Download { id: f.id.clone(), dest: hdest.clone() }).unwrap();
+    let ok = wait(10, || same(&hdest, &small)) && wait(5, || h.st.lock().unwrap().saved.contains_key(&f.id));
+    check(out, "host can save the file too", ok, String::new());
+
+    // large files, and names that are already there
+    std::fs::write(own.join("big.bin"), &big).unwrap();
+    std::fs::write(all.join("big.bin"), b"was here before").unwrap();
+    htx.send(Cmd::ShareFiles(vec![own.join("big.bin")])).unwrap();
+    wait(10, || find(v, "big.bin").is_some());
+    let ids: Vec<String> = v.st.lock().unwrap().files.iter().map(|f| f.id.clone()).collect();
+    let t0 = Instant::now();
+    vtx.send(Cmd::DownloadAll { ids: ids.clone(), dir: all.clone() }).unwrap();
+    let ok = ids.len() == 3 && wait(60, || all.join("big (2).bin").exists());
+    let secs = t0.elapsed().as_secs_f64();
+    let ok = ok && same(&all.join("big (2).bin"), &big) && same(&all.join("upload test.bin"), &small) && same(&all.join("empty.txt"), b"") && same(&all.join("big.bin"), b"was here before");
+    check(out, "download all saves everything and replaces nothing", ok, format!("{:.0} MB/s", BIG as f64 / 1e6 / secs));
+    let ok = wait(5, || !h.st.lock().unwrap().busy() && !v.st.lock().unwrap().busy());
+    check(out, "nothing counts as transferring afterwards", ok, String::new());
+
+    // cancelling
+    let id = find(v, "big.bin").map(|f| f.id).unwrap_or_default();
+    let gone = dir.join("cancelled.bin");
+    vtx.send(Cmd::Download { id: id.clone(), dest: gone.clone() }).unwrap();
+    let mut x = None;
+    wait(20, || { x = moving(v, "Downloading"); x.is_some() });
+    let (part, asks) = (parts(&dir) == 1 && !gone.exists(), v.st.lock().unwrap().busy() && h.st.lock().unwrap().busy());
+    vtx.send(Cmd::Cancel(x.unwrap_or(0))).unwrap();
+    let ok = x.is_some() && wait(5, || parts(&dir) == 0 && h.st.lock().unwrap().sending == 0) && !gone.exists();
+    check(out, "cancelled download leaves nothing behind", ok && part && asks, format!("temporary name: {part}, asks before closing: {asks}"));
+    let again = dir.join("again.bin");
+    vtx.send(Cmd::Download { id: id.clone(), dest: again.clone() }).unwrap();
+    let ok = wait(60, || again.exists()) && same(&again, &big);
+    check(out, "the same file downloads fine after that", ok, String::new());
+
+    std::fs::write(up.join("big up.bin"), &big).unwrap();
+    for (who, tx, s, label) in [("viewer", vtx, v, "Uploading"), ("host", htx, h, "Receiving")] {
+        vtx.send(Cmd::ShareFiles(vec![up.join("big up.bin")])).unwrap();
+        let mut x = None;
+        wait(20, || { x = moving(s, label); x.is_some() });
+        let grew = wait(3, || uploads().0 == 3 && uploads().1 > small.len() as u64);
+        tx.send(Cmd::Cancel(x.unwrap_or(0))).unwrap();
+        let ok = x.is_some() && grew && wait(10, || uploads() == (2, small.len() as u64) && stored() == 2 && !v.st.lock().unwrap().busy());
+        check(out, &format!("upload cancelled by the {who} is deleted"), ok && find(v, "big up.bin").is_none(), format!("counted while arriving: {grew}"));
+    }
+
+    // removing: uploaded copies are deleted, the host's own files never
+    vtx.send(Cmd::Download { id: id.clone(), dest: gone.clone() }).unwrap();
+    wait(20, || moving(v, "Downloading").is_some());
+    htx.send(Cmd::Remove(vec![id, f.id])).unwrap();
+    let ok = wait(10, || v.st.lock().unwrap().files.len() == 1 && uploads() == (1, 0) && stored() == 1 && parts(&dir) == 0) && !gone.exists();
+    check(out, "host removes files, also while they download", ok, format!("{:?}", uploads()));
+    check(out, "the host's own file is untouched", same(&own.join("big.bin"), &big) && same(&up.join("upload test.bin"), &small), String::new());
+
+    // someone who joins later gets the current list
+    let late = Shared::new(|| {});
+    let code = h.st.lock().unwrap().code.clone();
+    let ltx = room::start(rt, late.clone(), Mode::Join { name: "Late".into(), code, turn: None });
+    wait(30, || late.st.lock().unwrap().phase == Phase::InRoom);
+    let ok = wait(5, || late.st.lock().unwrap().files.iter().map(|f| f.name.as_str()).eq(["empty.txt"]));
+    check(out, "late joiner sees the files that are left", ok, String::new());
+    ltx.send(Cmd::Leave).unwrap();
+    wait(10, || h.st.lock().unwrap().roster.len() == 2);
+
+    // leave one download running for the end of the room
+    htx.send(Cmd::ShareFiles(vec![own.join("big.bin")])).unwrap();
+    dir
+}
+
+/// After both sides left: no temporary files anywhere.
+fn leftover_checks(out: &mut String, check: Check, dir: &std::path::Path, h: &Shared, v: &Shared) {
+    use std::sync::atomic::Ordering;
+    let ok = wait(5, || h.closed.load(Ordering::Acquire) && v.closed.load(Ordering::Acquire));
+    let (left, half) = (upload_dirs().len(), parts(dir));
+    check(out, "leaving deletes uploads and unfinished downloads", ok && left == 0 && half == 0, format!("closed: {ok}, upload folders: {left}, partial files: {half}"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `--filetest`: only the file checks, without streaming.
+pub fn run_files() -> String {
+    let (mut out, mut pass) = (String::new(), true);
+    let mut check = |out: &mut String, name: &str, ok: bool, detail: String| {
+        pass &= ok;
+        let _ = writeln!(out, "[{}] {name}{}", if ok { "PASS" } else { "FAIL" }, if detail.is_empty() { String::new() } else { format!(": {detail}") });
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (h, v) = (Shared::new(|| {}), Shared::new(|| {}));
+    let htx = room::start(rt.handle(), h.clone(), Mode::Host { name: "Tester Host".into(), codec: "video/VP9".into(), turn: None });
+    wait(20, || !h.st.lock().unwrap().code.is_empty());
+    let code = h.st.lock().unwrap().code.clone();
+    let vtx = room::start(rt.handle(), v.clone(), Mode::Join { name: "Tester Viewer".into(), code, turn: None });
+    let ok = wait(30, || v.st.lock().unwrap().phase == Phase::InRoom);
+    check(&mut out, "viewer joins the room", ok, String::new());
+    if !ok { return out; }
+    let dir = file_checks(&mut out, &mut check, rt.handle(), &htx, &vtx, &h, &v);
+    wait(10, || v.st.lock().unwrap().files.len() == 2);
+    let f = v.st.lock().unwrap().files.last().cloned().unwrap();
+    vtx.send(Cmd::Download { id: f.id, dest: dir.join("cut off.bin") }).unwrap();
+    let ok = wait(20, || parts(&dir) == 1);
+    check(&mut out, "a download is running when the room closes", ok, String::new());
+    drop(htx); // as when the window is closed
+    let ok = wait(10, || v.st.lock().unwrap().status == "Room ended");
+    check(&mut out, "closing the host's window ends the room", ok, String::new());
+    drop(vtx);
+    leftover_checks(&mut out, &mut check, &dir, &h, &v);
+    let _ = writeln!(out, "{}", if pass { "ALL PASSED" } else { "SOME CHECKS FAILED" });
+    out
+}
+
 pub fn run() -> String {
     let mut out = String::new();
     let mut pass = true;
@@ -291,31 +443,7 @@ pub fn run() -> String {
         htx.send(Cmd::Quality(crate::room::Quality::default())).unwrap();
     }
 
-    // files: viewer uploads, then downloads it back
-    let dir = std::env::temp_dir().join(format!("hqss-selftest-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let src_path = dir.join("upload test.bin");
-    let data: Vec<u8> = (0..(6 * 1024 * 1024 + 123)).map(|i| (i * 7 % 251) as u8).collect();
-    std::fs::write(&src_path, &data).unwrap();
-    let ok = wait(10, || v.st.lock().unwrap().files_ready);
-    check(&mut out, "viewer file channel ready", ok, String::new());
-    let t0 = Instant::now();
-    vtx.send(Cmd::ShareFiles(vec![src_path.clone()])).unwrap();
-    let file_line = || v.st.lock().unwrap().lines.iter().rev().find(|l| l.kind == LineKind::File).and_then(|l| l.file.clone());
-    let ok = wait(60, || file_line().is_some());
-    check(&mut out, "viewer upload appears as a file card", ok, format!("{:.1}s", t0.elapsed().as_secs_f64()));
-    if let Some(f) = file_line() {
-        let dest = dir.join("downloaded.bin");
-        let _ = std::fs::remove_file(&dest);
-        let t0 = Instant::now();
-        vtx.send(Cmd::Download { id: f.id.clone(), name: f.name.clone(), size: f.size, dest: dest.clone() }).unwrap();
-        let ok = wait(60, || std::fs::read(&dest).map(|d| d == data).unwrap_or(false));
-        check(&mut out, "download matches the uploaded bytes", ok, format!("{} in {:.1}s", f.size, t0.elapsed().as_secs_f64()));
-        let hdest = dir.join("host-saved.bin");
-        htx.send(Cmd::Download { id: f.id, name: f.name, size: f.size, dest: hdest.clone() }).unwrap();
-        let ok = wait(10, || std::fs::read(&hdest).map(|d| d == data).unwrap_or(false));
-        check(&mut out, "host can save the file too", ok, String::new());
-    }
+    let dir = file_checks(&mut out, &mut check, rt.handle(), &htx, &vtx, &h, &v);
 
     // end of room reaches the viewer
     htx.send(Cmd::StopShare).unwrap();
@@ -326,8 +454,7 @@ pub fn run() -> String {
     let ok = wait(10, || v.st.lock().unwrap().status == "Room ended");
     check(&mut out, "ending the room reaches viewer", ok, format!("{:?}", v.st.lock().unwrap().banner));
     let _ = vtx.send(Cmd::Leave);
-    std::thread::sleep(Duration::from_millis(500));
-    let _ = std::fs::remove_dir_all(&dir);
+    leftover_checks(&mut out, &mut check, &dir, &h, &v);
     let _ = writeln!(out, "{}", if pass { "ALL PASSED" } else { "SOME CHECKS FAILED" });
     out
 }

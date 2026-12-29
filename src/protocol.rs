@@ -10,12 +10,17 @@
 //! Peer-to-peer, "ctl" data channel: one JSON `Ctl` per message.
 //! Peer-to-peer, "files" data channel: text = JSON `FileCtl`, binary = chunk
 //! of the transfer currently in progress in that direction (never interleaved).
+//! Unknown messages and fields are ignored, so new ones must be optional.
 use serde::{Deserialize, Serialize};
 
 pub const CODE_CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 pub const MAX_NAME: usize = 24;
 pub const MAX_CHAT: usize = 500;
-pub const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024; // 4 GB: native app streams files to disk
+/// What this version can do with files, told in `Hello` and `Welcome`. 0 = up to 0.3.0;
+/// 1 = reports progress (`Ack`), any file size, `UpStop`, `Files` and `Gone`.
+pub const FILES_LEVEL: u8 = 1;
+/// Hosts up to 0.3.0 refuse larger uploads.
+pub const OLD_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
 pub const CHUNK: usize = 64 * 1024;
 
 pub fn gen_code() -> String {
@@ -37,6 +42,27 @@ pub struct FileInfo {
     pub id: String,
     pub name: String,
     pub size: u64,
+}
+
+/// A file that can be downloaded from the room.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FileEntry {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub from: String,
+    /// Shared by the host from their own disk; otherwise the host keeps a copy.
+    #[serde(default)] pub host: bool,
+}
+
+impl ChatLine {
+    pub fn entry(&self) -> Option<FileEntry> {
+        self.file.as_ref().map(|f| FileEntry { id: f.id.clone(), name: f.name.clone(), size: f.size, from: self.from.clone(), host: self.host })
+    }
+    /// The file was removed: keep the line, but nothing to download.
+    pub fn file_gone(&mut self) {
+        if let Some(f) = self.file.take() { self.text = f.name; }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -63,10 +89,14 @@ impl ChatLine {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Ctl {
     // viewer -> host
-    Hello { name: String },
+    Hello { name: String, #[serde(default)] files: u8 },
     Say { text: String },
     // host -> viewer
-    Welcome { name: String, host: String, sharing: bool, history: Vec<ChatLine> },
+    Welcome { name: String, host: String, sharing: bool, history: Vec<ChatLine>, #[serde(default)] files: u8 },
+    /// Files shared before this viewer joined, in one or more messages
+    Files { list: Vec<FileEntry> },
+    /// Files the host removed
+    Gone { ids: Vec<String> },
     Line { line: ChatLine },
     Roster { names: Vec<String>, host: String },
     Share { on: bool },
@@ -80,6 +110,12 @@ pub enum FileCtl {
     Up { name: String, size: u64 },
     /// viewer -> host: upload finished
     UpEnd,
+    /// host -> viewer: stop sending upload number `seq`
+    UpStop { seq: u64, text: String },
+    /// viewer -> host: no longer wants file `id`; answered by its `FileEnd`
+    Cancel { id: String },
+    /// receiver -> sender: `got` bytes of transfer number `seq` are on disk (or discarded)
+    Ack { seq: u64, got: u64 },
     /// viewer -> host: please send file `id`
     Get { id: String },
     /// host -> viewer: file `id` follows
