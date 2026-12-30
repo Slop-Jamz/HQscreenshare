@@ -3,12 +3,13 @@ use crate::audio::{self, AudioChoice};
 use crate::files::fmt_size;
 use crate::protocol::{clean_code, ChatLine, FileEntry, LineKind};
 use crate::room::{self, Cmd, Mode, Phase, Quality, Shared, Tone, Transfer, Turn};
+use crate::screen::{self, PopOut, PopSetup, Screen};
+use crate::view::View;
 use crate::update::{self, Updater};
 use crate::video::{self, VideoChoice};
-use crate::view::View;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -101,17 +102,17 @@ pub struct App {
     /// Rooms that were left and may still be tidying up.
     left: Vec<Arc<Shared>>,
     fullscreen: bool,
-    remote_tex: Option<TextureHandle>,
-    remote_seq: u64,
-    /// Debug counter: remote frames shown since `drawn_at`.
-    drawn: u32,
-    drawn_at: std::time::Instant,
+    /// Viewer: the stream in this window.
+    screen: Screen,
+    /// Viewer: the stream in its own window, while that is open.
+    pop: Option<Arc<PopOut>>,
+    pop_setup: PopSetup,
+    /// Whether new pictures go to the pop-out instead of this window.
+    popped: Arc<AtomicBool>,
     preview_tex: Option<TextureHandle>,
     preview_seq: u64,
     volume: f32,
     updater: Updater,
-    /// Viewer: zoom and position in the stream.
-    view: View,
 }
 
 impl App {
@@ -133,9 +134,8 @@ impl App {
             shared: None, cmd: None, settings, code_in: String::new(), start_error: None,
             sources: Vec::new(), source: None, audio_opts: Vec::new(), audio: AudioChoice::System, quality: Quality::default(),
             chat_in: String::new(), show_chat: true, tab: Tab::Chat, confirm: None, may_close: false, left: Vec::new(), fullscreen: false,
-            remote_tex: None, remote_seq: 0, drawn: 0, drawn_at: std::time::Instant::now(), preview_tex: None, preview_seq: 0, volume: 1.0,
-            view: View::default(),
-            updater: { let ctx = cc.egui_ctx.clone(); Updater::new(move || ctx.request_repaint()) },
+            screen: Screen::new("main window"), pop: None, pop_setup: PopSetup { pin: true, size: None }, popped: Arc::default(), preview_tex: None, preview_seq: 0, volume: 1.0,
+            updater: { let ctx = cc.egui_ctx.clone(); Updater::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT)) },
         };
         if std::env::var_os("HQSS_DEMO").is_none() { app.updater.check(); }
         app.demo();
@@ -210,11 +210,16 @@ impl App {
 
     fn start_room(&mut self, mode: Mode) {
         let ctx = self.ctx.clone();
-        let shared = Shared::new(move || ctx.request_repaint());
+        let popped = self.popped.clone();
+        let shared = Shared::new(move |picture| {
+            let popped = popped.load(Ordering::Relaxed);
+            if popped { ctx.request_repaint_of(screen::pop_id()); }
+            if !popped || !picture { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+        });
         shared.volume.store(self.volume.to_bits(), Ordering::Relaxed);
         self.cmd = Some(room::start(self.rt.handle(), shared.clone(), mode));
         self.shared = Some(shared);
-        self.remote_tex = None; self.preview_tex = None; self.remote_seq = 0; self.preview_seq = 0; self.view = View::default();
+        self.screen = Screen::new("main window"); self.preview_tex = None; self.preview_seq = 0;
         self.start_error = None;
     }
 
@@ -234,6 +239,7 @@ impl App {
             let st = sh.st.lock().unwrap();
             self.start_error = if st.code.is_empty() { st.banner.clone() } else { None };
         }
+        self.unpop();
         self.left.retain(|s| !s.closed.load(Ordering::Acquire));
         self.left.extend(self.shared.take());
         self.cmd = None; // ends the session
@@ -272,6 +278,8 @@ impl eframe::App for App {
         if ui.input(|i| i.viewport().close_requested()) && !self.may_close && self.busy() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Close);
+            // The question must be seen when closing from the taskbar with only the pop-out visible.
+            if ui.input(|i| i.viewport().minimized == Some(true)) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false)); }
         }
         self.confirm_dialog(ui.ctx());
         let ended_back = self.shared.as_ref().map(|s| {
@@ -399,6 +407,10 @@ impl App {
             (s.phase, s.is_host, s.code.clone(), s.status.clone(), s.tone, s.banner.clone(), s.sharing, s.remote_sharing, s.stats.clone(), s.host_name.clone(), s.viewers, s.hdr_active, s.uploads_bytes, s.disk_free)
         };
 
+        if self.pop.as_ref().is_some_and(|p| p.closed()) { self.unpop(); }
+        if let Some(p) = &self.pop { p.keep_open(ui.ctx()); }
+        self.volume = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+
         // dropped files -> share
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() && phase == Phase::InRoom { self.send(Cmd::ShareFiles(dropped)); }
@@ -466,51 +478,30 @@ impl App {
                     }
                     self.preview_tex.clone()
                 } else { None }
-            } else if remote_sharing {
-                let f = sh.frame.lock().unwrap();
-                if f.seq != self.remote_seq && f.width > 0 {
-                    self.remote_seq = f.seq;
-                    // fully opaque, so the cheaper premultiplied conversion is exact
-                    let img = egui::ColorImage::from_rgba_premultiplied([f.width, f.height], &f.rgba);
-                    drop(f);
-                    self.drawn += 1;
-                    if self.drawn_at.elapsed().as_secs() >= 1 {
-                        room::trace(&format!("viewer window: {} new frames drawn", self.drawn));
-                        (self.drawn, self.drawn_at) = (0, std::time::Instant::now());
-                    }
-                    match &mut self.remote_tex { Some(t) => t.set(img, TextureOptions::LINEAR), None => self.remote_tex = Some(ui.ctx().load_texture("remote", img, TextureOptions::LINEAR)) }
-                }
-                self.remote_tex.clone()
-            } else { self.view = View::default(); None };
-            let mut zoom_step = None; // from the zoom buttons
+            } else if self.pop.is_some() { None } else { self.screen.picture(ui.ctx(), &sh, remote_sharing) };
 
             match &shown {
-                Some(tex) => {
-                    let [w, h] = tex.resolution();
-                    let img = egui::vec2(w as f32, h as f32);
-                    // The host's own preview is small and just for checking, so only viewers zoom.
-                    if !is_host {
-                        let resp = self.view.interact(ui, rect, img);
-                        if resp.double_clicked() { self.toggle_fullscreen(ui.ctx()); }
-                    }
-                    let r = self.view.rect(rect, img);
-                    ui.painter().with_clip_rect(rect).image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                // The host's own preview is small and just for checking, so only viewers zoom.
+                Some(tex) if is_host => screen::draw(ui, rect, View::default().rect(rect, tex.resolution_vec2()), tex),
+                Some(tex) => if self.screen.show(ui, rect, tex).double_clicked() { self.toggle_fullscreen(ui.ctx()); },
+                None if self.pop.is_some() => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(rect.height() / 2.0 - 30.0);
+                        ui.label(RichText::new("The stream is in its own window.").size(16.0).color(Color32::GRAY));
+                        ui.add_space(8.0);
+                        if ui.button("Put it back here").clicked() { self.unpop(); }
+                    });
                 }
                 None => {
-                    let msg = match (phase, is_host) {
-                        (Phase::Ended, _) => "This room has ended.".to_string(),
-                        (_, true) => "Pick what to share above, then click \"Share\".".to_string(),
-                        _ => format!("{host_name} isn't sharing their screen yet."),
-                    };
+                    let msg = if is_host && phase != Phase::Ended { "Pick what to share above, then click \"Share\".".to_string() } else { screen::no_picture(phase, &host_name) };
                     ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(16.0).color(Color32::GRAY)));
                 }
             }
 
             // overlays
-            let overlay_bg = Color32::from_black_alpha(160);
             if !stats.is_empty() && (sharing || remote_sharing) {
                 egui::Area::new(ui.scope_id().with("stats")).fixed_pos(rect.min + egui::vec2(8.0, 8.0)).show(ui.ctx(), |ui| {
-                    egui::Frame::new().fill(overlay_bg).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+                    egui::Frame::new().fill(screen::OVERLAY).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                         let label = if is_host { format!("You are sharing ({viewers} watching)\n{stats}") } else { stats.clone() };
                         ui.add(egui::Label::new(RichText::new(label).monospace().size(12.0).color(Color32::LIGHT_GRAY)).extend());
                     });
@@ -518,33 +509,38 @@ impl App {
             }
             if !is_host && phase == Phase::InRoom {
                 egui::Area::new(ui.scope_id().with("ctrls")).pivot(egui::Align2::RIGHT_TOP).fixed_pos(rect.right_top() + egui::vec2(-8.0, 8.0)).show(ui.ctx(), |ui| {
-                    egui::Frame::new().fill(overlay_bg).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
+                    egui::Frame::new().fill(screen::OVERLAY).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if shown.is_some() {
-                                let tip = "Scroll over the stream to zoom in, drag to move around. Only you see it.";
-                                ui.label(RichText::new("Zoom").color(Color32::LIGHT_GRAY)).on_hover_text(tip);
-                                if ui.add_enabled(self.view.zoomed(), egui::Button::new("−")).on_hover_text("Zoom out").clicked() { zoom_step = Some(1.0 / 1.5); }
-                                ui.label(RichText::new(format!("{:.1}×", self.view.zoom)).monospace().color(Color32::LIGHT_GRAY)).on_hover_text(tip);
-                                if ui.button("+").on_hover_text("Zoom in").clicked() { zoom_step = Some(1.5); }
-                                if ui.add_enabled(self.view.zoomed(), egui::Button::new("Fit")).on_hover_text("Show the whole picture").clicked() { zoom_step = Some(0.0); }
-                                ui.separator();
+                            if let Some(tex) = &shown { self.screen.zoom_buttons(ui, rect, tex); ui.separator(); }
+                            screen::volume_slider(ui, &sh);
+                            if self.pop.is_none() {
+                                if shown.is_some() && ui.button("Pop out").on_hover_text("Show the stream in its own window that stays in front of other windows").clicked() {
+                                    if self.fullscreen { self.toggle_fullscreen(ui.ctx()); }
+                                    self.pop_out(&sh);
+                                }
+                                if ui.button(if self.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() { self.toggle_fullscreen(ui.ctx()); }
                             }
-                            ui.label(RichText::new("Volume").color(Color32::LIGHT_GRAY));
-                            if ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false)).changed() {
-                                sh.volume.store(self.volume.to_bits(), Ordering::Relaxed);
-                            }
-                            if ui.button(if self.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() { self.toggle_fullscreen(ui.ctx()); }
                         });
                     });
                 });
             }
-            if let (Some(f), Some(tex)) = (zoom_step, &shown) {
-                let [w, h] = tex.resolution();
-                self.view.zoom_at(rect, egui::vec2(w as f32, h as f32), rect.center(), f);
-                ui.ctx().request_repaint();
-            }
         });
         if self.fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.toggle_fullscreen(&ui.ctx().clone()); }
+    }
+
+    fn pop_out(&mut self, sh: &Arc<Shared>) {
+        self.pop = Some(PopOut::open(sh.clone(), self.pop_setup));
+        self.popped.store(true, Ordering::Relaxed);
+        self.screen = Screen::new("main window"); // frees the picture
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// Closes the pop-out window, if it is open.
+    fn unpop(&mut self) {
+        let Some(p) = self.pop.take() else { return };
+        self.pop_setup = p.setup();
+        self.popped.store(false, Ordering::Relaxed);
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {

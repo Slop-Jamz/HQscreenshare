@@ -154,11 +154,12 @@ pub struct Shared {
     pub audio_tap: Mutex<Option<Vec<i16>>>,
     /// The session is over and its temporary files are gone.
     pub closed: AtomicBool,
-    pub repaint: Box<dyn Fn() + Send + Sync>,
+    /// Called on changes; true when only a new picture of the stream arrived.
+    pub repaint: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 impl Shared {
-    pub fn new(repaint: impl Fn() + Send + Sync + 'static) -> Arc<Shared> {
+    pub fn new(repaint: impl Fn(bool) + Send + Sync + 'static) -> Arc<Shared> {
         Arc::new(Shared {
             st: Mutex::new(State::default()),
             frame: Mutex::new(RemoteFrame::default()),
@@ -171,7 +172,7 @@ impl Shared {
     }
     fn edit(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.st.lock().unwrap());
-        (self.repaint)();
+        (self.repaint)(false);
     }
 }
 
@@ -818,7 +819,7 @@ impl Engine {
             Some(codec) => VideoSink::Gpu { src: self.video_src.clone(), codec, encoder_name: self.encoder_name.clone() },
             None => VideoSink::Raw(self.video_src.clone()),
         };
-        match VideoCapture::start(video.clone(), sink, self.cap_cfg.clone(), self.sh.preview.clone(), move || (sh.repaint)()) {
+        match VideoCapture::start(video.clone(), sink, self.cap_cfg.clone(), self.sh.preview.clone(), move || (sh.repaint)(false)) {
             Ok(c) => self.vcap = Some(c),
             Err(e) => { self.banner(Some(format!("Couldn't start capturing: {e}"))); return; }
         }
@@ -1381,7 +1382,7 @@ async fn render_video(track: RtcVideoTrack, sh: Arc<Shared>) {
             std::mem::swap(&mut fr.rgba, &mut rgba);
             (fr.width, fr.height, fr.seq) = (w, h, seq);
         }
-        (sh.repaint)();
+        (sh.repaint)(true);
     }
 }
 

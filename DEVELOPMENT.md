@@ -19,6 +19,9 @@ with the 6-letter room code watches, chats and swaps files. Ships as a single ex
   screen. The host can turn it off or adjust the brightness in the toolbar.
 - **Zoom**: viewers scroll over the stream to zoom in and drag to move around. It happens only in
   their own window; the stream arrives in the resolution the host picked either way.
+- **Pop-out**: viewers can put the stream in its own always-on-top window. It is a deferred egui viewport, so it
+  repaints by itself: a minimized main window is only repainted about 10 times a second. While it is open, new
+  pictures repaint only the pop-out (`Shared.repaint(true)`), other changes both windows.
 - **Audio** can be one program only (Windows process-loopback capture), all system audio
   except this app, or any input device.
 - **Files**: viewers' uploads are kept in `%TEMP%\hq-screenshare-<pid>-<random>` on the host's PC, whose size the
@@ -62,5 +65,6 @@ Set `HQSS_DEBUG=1` for a signaling/connection trace on stderr.
 - `src/audio.rs` – per-app / system / device audio capture
 - `src/playback.rs` – viewer audio output
 - `src/update.rs` – signed self-updates from GitHub releases (`examples/sign.rs` signs them)
+- `src/screen.rs` – the stream picture for viewers, and the pop-out window
 - `src/view.rs` – zoom and pan of the stream picture
 - `src/protocol.rs` – message formats

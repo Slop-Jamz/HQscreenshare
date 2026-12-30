@@ -7,6 +7,7 @@ mod hwenc;
 mod playback;
 mod protocol;
 mod room;
+mod screen;
 mod selftest;
 mod signaling;
 mod update;

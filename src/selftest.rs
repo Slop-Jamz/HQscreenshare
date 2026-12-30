@@ -174,7 +174,7 @@ fn window_checks(out: &mut String, check: Check, htx: &tokio::sync::mpsc::Unboun
 /// `--testviewer CODE`: joins and decodes until killed (60 s at most).
 pub fn headless_viewer(code: &str) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let v = Shared::new(|| {});
+    let v = Shared::new(|_| {});
     v.volume.store(0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let _tx = room::start(rt.handle(), v.clone(), Mode::Join { name: "Bench".into(), code: code.into(), turn: None });
     std::thread::sleep(Duration::from_secs(60));
@@ -196,7 +196,7 @@ pub fn cpu_bench() -> String {
     let codec = std::env::var("HQSS_CODEC").unwrap_or_else(|_| "video/VP9".into());
     let want = std::env::var("HQSS_WINDOW").ok();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let h = Shared::new(|| {});
+    let h = Shared::new(|_| {});
     let htx = room::start(rt.handle(), h.clone(), Mode::Host { name: "Bench Host".into(), codec: codec.clone(), turn: None });
     if !wait(20, || !h.st.lock().unwrap().code.is_empty()) { return "no room\n".into(); }
     let code = h.st.lock().unwrap().code.clone();
@@ -312,7 +312,7 @@ fn file_checks(out: &mut String, check: Check, rt: &tokio::runtime::Handle, htx:
     check(out, "the host's own file is untouched", same(&own.join("big.bin"), &big) && same(&up.join("upload test.bin"), &small), String::new());
 
     // someone who joins later gets the current list
-    let late = Shared::new(|| {});
+    let late = Shared::new(|_| {});
     let code = h.st.lock().unwrap().code.clone();
     let ltx = room::start(rt, late.clone(), Mode::Join { name: "Late".into(), code, turn: None });
     wait(30, || late.st.lock().unwrap().phase == Phase::InRoom);
@@ -343,7 +343,7 @@ pub fn run_files() -> String {
         let _ = writeln!(out, "[{}] {name}{}", if ok { "PASS" } else { "FAIL" }, if detail.is_empty() { String::new() } else { format!(": {detail}") });
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (h, v) = (Shared::new(|| {}), Shared::new(|| {}));
+    let (h, v) = (Shared::new(|_| {}), Shared::new(|_| {}));
     let htx = room::start(rt.handle(), h.clone(), Mode::Host { name: "Tester Host".into(), codec: "video/VP9".into(), turn: None });
     wait(20, || !h.st.lock().unwrap().code.is_empty());
     let code = h.st.lock().unwrap().code.clone();
@@ -374,8 +374,8 @@ pub fn run() -> String {
         let _ = writeln!(out, "[{}] {name}{}", if ok { "PASS" } else { "FAIL" }, if detail.is_empty() { String::new() } else { format!(": {detail}") });
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let h = Shared::new(|| {});
-    let v = Shared::new(|| {});
+    let h = Shared::new(|_| {});
+    let v = Shared::new(|_| {});
 
     let codec = std::env::var("HQSS_CODEC").unwrap_or_else(|_| "video/VP9".into());
     let _ = writeln!(out, "codec under test: {codec}");
@@ -393,7 +393,7 @@ pub fn run() -> String {
     check(&mut out, "roster shows both people", ok, format!("{:?}", v.st.lock().unwrap().roster));
 
     // nonexistent room
-    let bad = Shared::new(|| {});
+    let bad = Shared::new(|_| {});
     let _btx = room::start(rt.handle(), bad.clone(), Mode::Join { name: "x".into(), code: "zzzzzz".into(), turn: None });
     let ok = wait(30, || bad.st.lock().unwrap().phase == Phase::Ended);
     check(&mut out, "joining a missing room fails cleanly", ok, format!("{:?}", bad.st.lock().unwrap().banner));
