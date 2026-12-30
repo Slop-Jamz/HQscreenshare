@@ -171,17 +171,20 @@ impl Rx {
 }
 
 /// A download on its way to `dest`, under a temporary name until it is complete.
-pub struct Part { file: Option<File>, path: PathBuf, dest: PathBuf, size: u64, got: u64, shown: Instant }
+pub struct Part { file: Option<File>, path: PathBuf, dest: PathBuf, size: u64, got: u64, shown: Instant, temp: bool }
 
 impl Part {
-    pub fn create(dest: &Path, size: u64) -> std::io::Result<Part> {
+    pub fn create(dest: &Path, size: u64) -> std::io::Result<Part> { Self::new(dest, size, false) }
+    /// A file that Windows deletes when this app stops for whatever reason; see `finish_temp`.
+    pub fn create_temp(dest: &Path, size: u64) -> std::io::Result<Part> { Self::new(dest, size, true) }
+    fn new(dest: &Path, size: u64, temp: bool) -> std::io::Result<Part> {
         let mut n = 1;
         loop {
             let mut p = dest.as_os_str().to_owned();
             p.push(if n == 1 { ".part".to_string() } else { format!(".{n}.part") });
             let path = PathBuf::from(p);
-            match File::create_new(&path) {
-                Ok(f) => return Ok(Part { file: Some(f), path, dest: dest.to_path_buf(), size, got: 0, shown: Instant::now() }),
+            match if temp { create_vanishing(&path) } else { File::create_new(&path) } {
+                Ok(f) => return Ok(Part { file: Some(f), path, dest: dest.to_path_buf(), size, got: 0, shown: Instant::now(), temp }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
                 Err(e) => return Err(e),
             }
@@ -198,6 +201,12 @@ impl Part {
         self.got += data.len() as u64;
         if self.got > self.size { return Err("more data arrived than expected".into()); }
         self.file.as_mut().unwrap().write_all(data).map_err(|e| format!("couldn't write to disk ({e})"))
+    }
+    /// Like `finish`, for `create_temp`: the file exists for as long as the returned handle.
+    pub fn finish_temp(mut self) -> Result<(PathBuf, File), String> {
+        if self.got != self.size || !self.temp { return Err("it arrived incomplete".into()); }
+        std::fs::rename(&self.path, &self.dest).map_err(|e| format!("couldn't save it ({e})"))?;
+        Ok((self.dest.clone(), self.file.take().unwrap()))
     }
     /// Moves the complete file into place and returns where it ended up.
     pub fn finish(mut self) -> Result<PathBuf, String> {
@@ -217,6 +226,12 @@ impl Drop for Part {
         self.file = None;
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Deleted by Windows once its last handle closes, so also when the app crashes or is ended.
+fn create_vanishing(path: &Path) -> std::io::Result<File> {
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE};
+    File::options().write(true).create_new(true).access_mode(FILE_GENERIC_WRITE.0 | DELETE.0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(path)
 }
 
 /// Host saving a file from the room to a place of its own.

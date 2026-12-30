@@ -6,6 +6,8 @@
 //!   host   -> viewer offer  {"sdp":"..."}       host's offer (host always offers)
 //!   viewer -> host   answer {"sdp":"..."}
 //!   either           ice    {"c":"...","mid":"0","idx":0}
+//! From 0.6.0 on the host approves people first and all of this is sealed; see people.rs.
+//! With an older version on the other side it is as above.
 //!
 //! Peer-to-peer, "ctl" data channel: one JSON `Ctl` per message.
 //! Peer-to-peer, "files" data channel: text = JSON `FileCtl`, binary = chunk
@@ -21,10 +23,13 @@ pub const MAX_CHAT: usize = 500;
 pub const FILES_LEVEL: u8 = 1;
 /// Hosts up to 0.3.0 refuse larger uploads.
 pub const OLD_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
+/// Told in `Hello` and `Welcome`. 1 = can watch others in the room than the host, and stream (0.7.0).
+pub const CAST_LEVEL: u8 = 1;
 pub const CHUNK: usize = 64 * 1024;
 
 pub fn gen_code() -> String {
-    (0..6).map(|_| CODE_CHARS[fastrand::usize(..CODE_CHARS.len())] as char).collect()
+    // 31 characters: taking bytes below 248 (31 * 8) keeps them equally likely
+    std::iter::repeat_with(crate::people::random::<1>).filter(|b| b[0] < 248).take(6).map(|b| CODE_CHARS[b[0] as usize % CODE_CHARS.len()] as char).collect()
 }
 pub fn clean_code(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
@@ -89,10 +94,22 @@ impl ChatLine {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Ctl {
     // viewer -> host
-    Hello { name: String, #[serde(default)] files: u8 },
+    Hello { name: String, #[serde(default)] files: u8, #[serde(default)] cast: u8 },
     Say { text: String },
+    /// Would like to stream (0.7.0, like all about streaming by others)
+    AskTurn,
+    /// The one whose turn it is has started or stopped streaming
+    Live { on: bool },
+    /// No longer wants to stream
+    HandBack,
+    // both ways
+    /// Connection details between whoever streams and someone watching, passed on by the host. `peer` is the
+    /// one watching ("host" is the host), and empty when this goes to them. `n` tells connections apart.
+    Rtc { peer: String, n: u32, kind: String, data: serde_json::Value },
     // host -> viewer
-    Welcome { name: String, host: String, sharing: bool, history: Vec<ChatLine>, #[serde(default)] files: u8 },
+    Welcome { name: String, host: String, sharing: bool, history: Vec<ChatLine>, #[serde(default)] files: u8, #[serde(default)] cast: u8,
+        /// It is this viewer's turn to stream
+        #[serde(default)] turn: bool, #[serde(default)] streamer: String },
     /// Files shared before this viewer joined, in one or more messages
     Files { list: Vec<FileEntry> },
     /// Files the host removed
@@ -100,6 +117,14 @@ pub enum Ctl {
     Line { line: ChatLine },
     Roster { names: Vec<String>, host: String },
     Share { on: bool },
+    /// This viewer may stream now, or no longer
+    Turn { on: bool },
+    /// Who streams or is about to; empty = the host
+    Streamer { name: String },
+    /// To the one streaming: everyone to stream to
+    Watchers { ids: Vec<String> },
+    /// The host removed this viewer (0.6.0)
+    Kicked,
     End,
 }
 

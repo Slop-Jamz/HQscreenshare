@@ -52,7 +52,7 @@ pub struct Grabber {
     /// The latest HDR frame, kept to redo a still picture when brightness changes.
     held: Option<Direct3D11CaptureFrame>,
     redo: bool,
-    /// Since when the latest frame has been missing part of a window that grew.
+    /// Since when the latest frame has been missing part of a window that grew, or was skipped.
     cropped: Option<Instant>,
 }
 
@@ -156,7 +156,8 @@ impl Grabber {
             let c = fr.ContentSize()?;
             let (w, h) = ((c.Width.max(0) as u32).min(d.Width) & !1, (c.Height.max(0) as u32).min(d.Height) & !1);
             // Minimized windows can report a tiny stand-in: keep the last real picture.
-            if w < 2 || h < 2 || self.minimized() { return Ok(()); }
+            // Once it is back, a still window may not send this one again.
+            if w < 2 || h < 2 || self.minimized() { self.cropped = Some(Instant::now()); return Ok(()); }
             self.cropped = (c.Width as u32 > d.Width || c.Height as u32 > d.Height).then(Instant::now);
             self.redo = false;
             let tex = match (self.hdr, &mut self.mapper) {

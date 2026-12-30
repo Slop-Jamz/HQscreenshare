@@ -64,6 +64,8 @@ impl Signaling {
             let mut opts = MqttOptions::new(client_id, *broker, PORT);
             opts.set_keep_alive(Duration::from_secs(30));
             opts.set_clean_session(true);
+            // The default of 10 KB is too tight for a sealed offer.
+            opts.set_max_packet_size(256 * 1024, 256 * 1024);
             opts.set_transport(Transport::tls_with_config(TlsConfiguration::Native));
             let (client, mut ev_loop) = AsyncClient::new(opts, 64);
             sig.clients.lock().unwrap().push(client.clone());

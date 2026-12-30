@@ -1,8 +1,9 @@
 //! egui user interface.
 use crate::audio::{self, AudioChoice};
 use crate::files::fmt_size;
+use crate::people::{self, Memory};
 use crate::protocol::{clean_code, ChatLine, FileEntry, LineKind};
-use crate::room::{self, Cmd, Mode, Phase, Quality, Shared, Tone, Transfer, Turn};
+use crate::room::{self, Cmd, Mode, Person, Phase, Quality, Request, Shared, Tone, Transfer, Turn};
 use crate::screen::{self, PopOut, PopSetup, Screen};
 use crate::view::View;
 use crate::update::{self, Updater};
@@ -36,27 +37,65 @@ const RES: &[(Option<u32>, &str)] = &[(None, "Native"), (Some(1440), "1440p"), (
 const FPS: &[u32] = &[60, 30, 15];
 const MBPS: &[u32] = &[2, 4, 8, 15, 25, 40];
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+/// Kept between starts. Values missing from the file get their default.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Settings {
     name: String,
     codec: String,
     turn: String,
     /// Whether this file was written by a version that knows GPU codecs.
-    #[serde(default)]
     gpu_known: bool,
+    quality: Quality,
+    volume: f32,
+    /// Share without sound at first.
+    no_audio: bool,
+    /// Programs viewers don't hear with all system audio, by file name.
+    leave_out: Vec<String>,
+    pop: PopSetup,
 }
 
-fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("HQ ScreenShare").join("settings.json"))
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { name: String::new(), codec: String::new(), turn: String::new(), gpu_known: false, quality: Quality::default(), volume: 1.0, no_audio: false, leave_out: vec!["Discord.exe".into()], pop: PopSetup::default() }
+    }
+}
+
+impl Settings {
+    /// Makes sure that whatever was in the file is something the app offers.
+    fn checked(mut self) -> Settings {
+        let d = Settings::default();
+        // Settings from before GPU encoding hold the old CPU default: move them to
+        // the new default once. A later choice of a CPU codec sticks.
+        if !self.gpu_known || !codec_options().iter().any(|c| c.0 == self.codec) { self.codec = codec_options()[0].0.clone(); }
+        self.gpu_known = true;
+        let q = &mut self.quality;
+        if !FPS.contains(&q.fps) { q.fps = d.quality.fps; }
+        if !MBPS.contains(&q.mbps) { q.mbps = d.quality.mbps; }
+        if !RES.iter().any(|r| r.0 == q.max_height) { q.max_height = d.quality.max_height; }
+        q.hdr_brightness = q.hdr_brightness.clamp(50, 200);
+        self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 1.0) } else { d.volume };
+        self.leave_out.retain(|n| !n.trim().is_empty());
+        self.leave_out.truncate(50);
+        self.pop = self.pop.checked();
+        self
+    }
+    /// The settings of a new install, for the same person.
+    fn reset(&self) -> Settings { Settings { name: self.name.clone(), ..Settings::default() }.checked() }
+}
+
+/// Where the app keeps what it remembers. HQSS_DATA replaces it for tests.
+fn data_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("HQSS_DATA") { return Some(d.into()); }
+    if std::env::var_os("HQSS_DEMO").is_some() { return None; }
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("HQ ScreenShare"))
 }
 fn load_settings() -> Settings {
-    settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let text = data_dir().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok());
+    text.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).unwrap_or_default().checked()
 }
 fn save_settings(s: &Settings) {
-    if let Some(p) = settings_path() {
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::to_string_pretty(s).unwrap_or_default());
-    }
+    if let Some(d) = data_dir() { people::write(&d.join("settings.json"), &serde_json::to_string_pretty(s).unwrap_or_default()); }
 }
 
 /// Windows' own fonts as fallbacks, for icons and other alphabets in names and chat.
@@ -76,7 +115,7 @@ enum Tab { Chat, Files }
 
 /// Questions asked before something is cut off or deleted.
 #[derive(Clone, Copy, PartialEq)]
-enum Confirm { Close, Leave, DeleteUploads }
+enum Confirm { Close, Leave, DeleteUploads, Reset }
 
 pub struct App {
     rt: tokio::runtime::Runtime,
@@ -84,6 +123,13 @@ pub struct App {
     shared: Option<Arc<Shared>>,
     cmd: Option<UnboundedSender<Cmd>>,
     settings: Settings,
+    /// What the file has, and when it was written.
+    saved: (Settings, std::time::Instant),
+    me: Arc<Memory>,
+    /// Requests to join that the taskbar button already flashed for.
+    flashed: usize,
+    /// Viewer: it was this app's turn to stream in the last frame.
+    had_turn: bool,
     code_in: String,
     start_error: Option<String>,
     // host controls
@@ -91,7 +137,6 @@ pub struct App {
     source: Option<VideoChoice>,
     audio_opts: Vec<AudioChoice>,
     audio: AudioChoice,
-    quality: Quality,
     // view
     chat_in: String,
     show_chat: bool,
@@ -106,12 +151,10 @@ pub struct App {
     screen: Screen,
     /// Viewer: the stream in its own window, while that is open.
     pop: Option<Arc<PopOut>>,
-    pop_setup: PopSetup,
     /// Whether new pictures go to the pop-out instead of this window.
     popped: Arc<AtomicBool>,
     preview_tex: Option<TextureHandle>,
     preview_seq: u64,
-    volume: f32,
     updater: Updater,
 }
 
@@ -123,18 +166,15 @@ impl App {
         visuals.extreme_bg_color = Color32::from_rgb(0x0f, 0x11, 0x15);
         cc.egui_ctx.set_visuals(visuals);
         add_system_fonts(&cc.egui_ctx);
-        let mut settings = load_settings();
-        // Settings from before GPU encoding hold the old CPU default: move them to
-        // the new default once. A later choice of a CPU codec sticks.
-        if !settings.gpu_known || !codec_options().iter().any(|c| c.0 == settings.codec) { settings.codec = codec_options()[0].0.clone(); }
-        settings.gpu_known = true;
+        let settings = load_settings();
         let mut app = App {
             rt: tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio"),
             ctx: cc.egui_ctx.clone(),
-            shared: None, cmd: None, settings, code_in: String::new(), start_error: None,
-            sources: Vec::new(), source: None, audio_opts: Vec::new(), audio: AudioChoice::System, quality: Quality::default(),
+            shared: None, cmd: None, saved: (settings.clone(), std::time::Instant::now()), me: Memory::new(data_dir()), flashed: 0, had_turn: false,
+            audio: if settings.no_audio { AudioChoice::None } else { AudioChoice::System }, settings, code_in: String::new(), start_error: None,
+            sources: Vec::new(), source: None, audio_opts: Vec::new(),
             chat_in: String::new(), show_chat: true, tab: Tab::Chat, confirm: None, may_close: false, left: Vec::new(), fullscreen: false,
-            screen: Screen::new("main window"), pop: None, pop_setup: PopSetup { pin: true, size: None }, popped: Arc::default(), preview_tex: None, preview_seq: 0, volume: 1.0,
+            screen: Screen::new("main window"), pop: None, popped: Arc::default(), preview_tex: None, preview_seq: 0,
             updater: { let ctx = cc.egui_ctx.clone(); Updater::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT)) },
         };
         if std::env::var_os("HQSS_DEMO").is_none() { app.updater.check(); }
@@ -147,13 +187,13 @@ impl App {
     fn demo(&mut self) {
         let Ok(d) = std::env::var("HQSS_DEMO") else { return };
         if d == "host" {
-            self.start_room(Mode::Host { name: "Demo Host".into(), codec: self.settings.codec.clone(), turn: None });
+            self.start_room(Mode::Host { name: "Demo Host".into(), codec: self.settings.codec.clone(), turn: None, me: self.me.clone(), again: false });
             self.refresh_sources();
             if let Some(v) = self.source.clone() { self.send(Cmd::StartShare { video: v, audio: self.audio.clone() }); }
             self.send(Cmd::Say("Welcome! Dropping the patch notes in a sec.".into()));
         } else if let Some(c) = d.strip_prefix("join:") {
-            self.volume = 0.0;
-            self.start_room(Mode::Join { name: "Demo Viewer".into(), code: c.into(), turn: None });
+            self.settings.volume = 0.0;
+            self.start_room(Mode::Join { name: "Demo Viewer".into(), code: c.into(), codec: self.settings.codec.clone(), turn: None, me: self.me.clone() });
         }
     }
 
@@ -162,10 +202,12 @@ impl App {
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = self.confirm else { return };
         // The transfers may finish while the question is open.
-        if self.shared.is_none() || (c != Confirm::DeleteUploads && !self.busy()) { self.confirm = None; return; }
-        let is_host = self.shared.as_ref().unwrap().st.lock().unwrap().is_host;
+        let still = match c { Confirm::Reset => self.shared.is_none(), Confirm::DeleteUploads => self.shared.is_some(), _ => self.busy() };
+        if !still { self.confirm = None; return; }
+        let is_host = self.is_host();
         let (title, text, yes, no) = match c {
             Confirm::DeleteUploads => ("Delete all uploaded files?", "Nobody in the room can download them any more. The people who uploaded them keep their own files.", "Delete", "Keep"),
+            Confirm::Reset => ("Reset all settings?", "Video quality, codec, volume, programs left out of the sound, relay and the pop-out window go back to how they were at first. Your name, remembered friends and last room stay.", "Reset", "Cancel"),
             _ => ("Files are still transferring", if is_host { "Leaving now stops them and ends the room for everyone." } else { "Leaving now stops them. Unfinished files are deleted." },
                 if c == Confirm::Close { "Close anyway" } else if is_host { "End room anyway" } else { "Leave anyway" }, "Keep going"),
         };
@@ -185,6 +227,7 @@ impl App {
             match c {
                 Confirm::Close => { self.may_close = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                 Confirm::Leave => { self.back_to_start(); }
+                Confirm::Reset => { self.settings = self.settings.reset(); self.audio = AudioChoice::System; self.save_settings(); }
                 Confirm::DeleteUploads => {
                     let ids = self.shared.as_ref().unwrap().st.lock().unwrap().files.iter().filter(|f| !f.host).map(|f| f.id.clone()).collect();
                     self.send(Cmd::Remove(ids));
@@ -204,8 +247,15 @@ impl App {
     }
 
     fn begin(&mut self, mode: Mode) {
-        save_settings(&self.settings);
+        self.save_settings();
         self.start_room(mode);
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(p) = &self.pop { self.settings.pop = p.setup(); }
+        match self.audio { AudioChoice::None => self.settings.no_audio = true, AudioChoice::System => self.settings.no_audio = false, _ => {} }
+        if self.settings != self.saved.0 { save_settings(&self.settings); }
+        self.saved = (self.settings.clone(), std::time::Instant::now());
     }
 
     fn start_room(&mut self, mode: Mode) {
@@ -216,9 +266,12 @@ impl App {
             if popped { ctx.request_repaint_of(screen::pop_id()); }
             if !popped || !picture { ctx.request_repaint_of(egui::ViewportId::ROOT); }
         });
-        shared.volume.store(self.volume.to_bits(), Ordering::Relaxed);
+        shared.volume.store(self.settings.volume.to_bits(), Ordering::Relaxed);
         self.cmd = Some(room::start(self.rt.handle(), shared.clone(), mode));
         self.shared = Some(shared);
+        self.send(Cmd::Quality(self.settings.quality));
+        self.send(Cmd::LeaveOut(self.settings.leave_out.clone()));
+        self.had_turn = false;
         self.screen = Screen::new("main window"); self.preview_tex = None; self.preview_seq = 0;
         self.start_error = None;
     }
@@ -266,6 +319,7 @@ impl eframe::App for App {
     /// Ends the room properly when the window is closed: viewers are told, and
     /// uploads and unfinished downloads are deleted.
     fn on_exit(&mut self) {
+        self.save_settings();
         self.cmd = None;
         self.left.extend(self.shared.take());
         let t = std::time::Instant::now();
@@ -282,6 +336,8 @@ impl eframe::App for App {
             if ui.input(|i| i.viewport().minimized == Some(true)) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false)); }
         }
         self.confirm_dialog(ui.ctx());
+        // Not with every step of a slider.
+        if self.saved.1.elapsed().as_millis() >= 1000 { self.save_settings(); } else if self.settings != self.saved.0 { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
         let ended_back = self.shared.as_ref().map(|s| {
             let st = s.st.lock().unwrap();
             st.phase == Phase::Ended && (st.code.is_empty() || st.banner.is_none() && !st.is_host && st.code.is_empty())
@@ -298,7 +354,7 @@ impl App {
         let state = self.updater.state();
         match &state {
             Ready(info) => {
-                save_settings(&self.settings);
+                self.save_settings();
                 self.updater.install_and_restart(info);
             }
             Available(info) | Failed(info, _) => {
@@ -340,6 +396,52 @@ impl App {
         });
     }
 
+    fn friends_list(&mut self, ui: &mut egui::Ui) {
+        let friends = self.me.friends();
+        egui::CollapsingHeader::new(format!("Remembered friends ({})", friends.len())).id_salt("friends").show(ui, |ui| {
+            ui.label(RichText::new("People you let into a room before. They get into your rooms without asking.").weak());
+            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| for f in &friends {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&f.name).color(name_color(&f.name)));
+                    if ui.small_button("Forget").on_hover_text("They have to be let in again next time").clicked() { self.me.unfriend(&f.key); }
+                });
+            });
+        });
+    }
+
+    /// Host: people at the door, and viewers who want to stream.
+    fn requests(&mut self, ui: &mut egui::Ui, list: &[Request], asks: &[Person]) {
+        // Hosts are often in a game: flash the taskbar button once for everyone new.
+        let n = list.len() + asks.len();
+        if n > self.flashed { ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational)); }
+        self.flashed = n;
+        if n == 0 { return; }
+        let friends = self.me.friends();
+        egui::Panel::top("requests").frame(egui::Frame::new().fill(Color32::from_rgb(0x2b, 0x33, 0x46)).inner_margin(8.0)).show(ui, |ui| { for r in list {
+            ui.horizontal_wrapped(|ui| {
+                if r.old {
+                    ui.strong("Someone with an older version wants to join.");
+                    ui.label(RichText::new("It can't tell you who they are, and gives up after about 20 seconds.").weak());
+                } else {
+                    ui.label(RichText::new(&r.name).strong().color(name_color(&r.name)));
+                    ui.strong("wants to join.");
+                    if friends.iter().any(|f| f.name == r.name) { ui.colored_label(tone_color(Tone::Warn), format!("This isn't the {} you let in before, or they are on another PC.", r.name)); }
+                }
+                let tip = if r.old { "They will have to ask again next time" } else { "From now on they get in without asking" };
+                if ui.add(egui::Button::new(RichText::new("Let in").color(Color32::BLACK)).fill(tone_color(Tone::Ok))).on_hover_text(tip).clicked() { self.send(Cmd::Admit(r.peer.clone())); }
+                if ui.button("Don't let in").clicked() { self.send(Cmd::Refuse(r.peer.clone())); }
+            });
+        }
+        for p in asks {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&p.name).strong().color(name_color(&p.name)));
+                ui.strong("wants to share their screen.");
+                if ui.add(egui::Button::new(RichText::new("Let them").color(Color32::BLACK)).fill(tone_color(Tone::Ok))).on_hover_text("Your own stream goes on until they start").clicked() { self.send(Cmd::GiveTurn(p.peer.clone())); }
+                if ui.button("Not now").clicked() { self.send(Cmd::DenyTurn(p.peer.clone())); }
+            });
+        } });
+    }
+
     // ===================================================================== start
     fn start_screen(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -357,7 +459,7 @@ impl App {
             ui.columns(2, |cols| {
                 card(&mut cols[0], |ui| {
                     ui.strong("Host a room");
-                    ui.label(RichText::new("You stream your screen; everyone with your room code can watch and chat.").weak());
+                    ui.label(RichText::new("You stream your screen; friends with your room code ask to join, and you let them in.").weak());
                     ui.add_space(6.0);
                     let opts = codec_options();
                     let cur = opts.iter().find(|c| c.0 == self.settings.codec).unwrap_or(&opts[0]).1.clone();
@@ -367,8 +469,15 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Each viewer gets their own copy of the stream, so your upload is roughly bitrate × viewers.").weak().small());
                     ui.add_space(6.0);
-                    if ui.button("Create room").clicked() {
-                        let m = Mode::Host { name: self.settings.name.clone(), codec: self.settings.codec.clone(), turn: self.turn() };
+                    let last = self.me.room();
+                    let mut open = None;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Create new room").clicked() { open = Some(false); }
+                        if let Some(r) = &last && ui.button(format!("Reopen room {}", r.code)).on_hover_text("Same code and chat as last time. Files from last time are gone.").clicked() { open = Some(true); }
+                    });
+                    if last.is_some() { ui.label(RichText::new("A new room gets a new code and deletes the old room's chat.").weak().small()); }
+                    if let Some(again) = open {
+                        let m = Mode::Host { name: self.settings.name.clone(), codec: self.settings.codec.clone(), turn: self.turn(), me: self.me.clone(), again };
                         self.begin(m);
                         self.refresh_sources();
                     }
@@ -384,7 +493,7 @@ impl App {
                     if ui.button("Join").clicked() || enter {
                         let code = clean_code(&self.code_in);
                         if code.is_empty() { self.start_error = Some("Enter the room code the host gave you.".into()); }
-                        else { let m = Mode::Join { name: self.settings.name.clone(), code, turn: self.turn() }; self.begin(m); }
+                        else { let m = Mode::Join { name: self.settings.name.clone(), code, codec: self.settings.codec.clone(), turn: self.turn(), me: self.me.clone() }; self.begin(m); }
                     }
                 });
             });
@@ -393,7 +502,11 @@ impl App {
                 ui.label(RichText::new("Strict networks can block direct connections. Enter the same TURN server on every computer. Format: turn:host:port|username|password").weak());
                 ui.add(egui::TextEdit::singleline(&mut self.settings.turn).hint_text("turn:example.com:3478|user|pass").desired_width(f32::INFINITY));
             });
+            ui.add_space(6.0);
+            self.friends_list(ui);
             ui.add_space(10.0);
+            if ui.button("Reset settings…").on_hover_text("Puts all settings back to how they were at first").clicked() { self.confirm = Some(Confirm::Reset); }
+            ui.add_space(6.0);
             self.version_line(ui);
         });
     }
@@ -402,14 +515,21 @@ impl App {
     fn room_screen(&mut self, ui: &mut egui::Ui) {
         let sh = self.shared.clone().unwrap();
         // snapshot what we need this frame
-        let (phase, is_host, code, status, tone, banner, sharing, remote_sharing, stats, host_name, viewers, hdr_active, uploads, free) = {
+        let (phase, is_host, code, status, tone, banner, sharing, remote_sharing, stats, host_name, viewers, hdr_active, uploads, free, requests, lost, streamer, asks, my_turn, asked, can_ask) = {
             let s = sh.st.lock().unwrap();
-            (s.phase, s.is_host, s.code.clone(), s.status.clone(), s.tone, s.banner.clone(), s.sharing, s.remote_sharing, s.stats.clone(), s.host_name.clone(), s.viewers, s.hdr_active, s.uploads_bytes, s.disk_free)
+            (s.phase, s.is_host, s.code.clone(), s.status.clone(), s.tone, s.banner.clone(), s.sharing, s.remote_sharing, s.stats.clone(), s.whose().to_string(), s.viewers, s.hdr_active, s.uploads_bytes, s.disk_free, s.requests.clone(), s.reconnecting, s.streamer.clone(), s.turn_asks.clone(), s.my_turn, s.asked, s.can_ask)
         };
 
-        if self.pop.as_ref().is_some_and(|p| p.closed()) { self.unpop(); }
+        if my_turn && !self.had_turn {
+            self.refresh_sources();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        self.had_turn = my_turn;
+        // Whoever streams sees their own preview, not a stream.
+        let watching = !sharing && (remote_sharing || !is_host);
+        if self.pop.as_ref().is_some_and(|p| p.closed()) || !watching { self.unpop(); }
         if let Some(p) = &self.pop { p.keep_open(ui.ctx()); }
-        self.volume = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+        self.settings.volume = f32::from_bits(sh.volume.load(Ordering::Relaxed));
 
         // dropped files -> share
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -436,7 +556,17 @@ impl App {
                             }
                         } else {
                             ui.separator();
-                            ui.label(format!("Watching {host_name}'s room · code {code}"));
+                            let host = sh.st.lock().unwrap().host_name.clone();
+                            ui.label(format!("{host}'s room · code {code}"));
+                            if my_turn {
+                                ui.separator();
+                                ui.label(RichText::new("It's your turn to share").color(tone_color(Tone::Ok)));
+                                if ui.button("Hand back").on_hover_text(format!("Stop, and let {host} share again")).clicked() { self.send(Cmd::HandBack); }
+                            } else if can_ask {
+                                ui.separator();
+                                if asked { ui.label(RichText::new(format!("Asked {host}…")).weak()); }
+                                else if ui.button("Ask to share").on_hover_text(format!("Ask {host} whether you can share your screen with the room")).clicked() { self.send(Cmd::AskTurn); }
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -452,11 +582,19 @@ impl App {
                     });
                 });
                 if let Some(b) = &banner { ui.colored_label(tone_color(Tone::Warn), b); }
-                if is_host && phase == Phase::InRoom { self.host_toolbar(ui, sharing, sharing && hdr_active); }
+                if is_host && !streamer.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&streamer).strong().color(name_color(&streamer)));
+                        ui.label(if remote_sharing { "is sharing their screen." } else { "can share their screen now." });
+                        if ui.button("Take back").on_hover_text("End their turn. Sharing something yourself does the same.").clicked() { self.send(Cmd::TakeBack); }
+                    });
+                }
+                if (is_host || my_turn) && phase == Phase::InRoom { self.host_toolbar(ui, sharing, sharing && hdr_active); }
                 ui.add_space(4.0);
             });
         }
         if self.shared.is_none() { return; }
+        if is_host { self.requests(ui, &requests, &asks); }
 
         if self.show_chat && phase != Phase::Connecting && !self.fullscreen {
             egui::Panel::right("chat").resizable(true).default_size(320.0).min_size(240.0).show(ui, |ui| self.side_panel(ui, &sh, phase));
@@ -468,7 +606,7 @@ impl App {
                 ui.centered_and_justified(|ui| ui.label(RichText::new(&status).size(18.0).color(Color32::GRAY)));
                 return;
             }
-            let shown = if is_host {
+            let shown = if !watching {
                 if sharing {
                     let p = sh.preview.lock().unwrap();
                     if p.seq != self.preview_seq && p.width > 0 {
@@ -481,8 +619,8 @@ impl App {
             } else if self.pop.is_some() { None } else { self.screen.picture(ui.ctx(), &sh, remote_sharing) };
 
             match &shown {
-                // The host's own preview is small and just for checking, so only viewers zoom.
-                Some(tex) if is_host => screen::draw(ui, rect, View::default().rect(rect, tex.resolution_vec2()), tex),
+                // The preview of one's own screen is small and just for checking, so it doesn't zoom.
+                Some(tex) if !watching => screen::draw(ui, rect, View::default().rect(rect, tex.resolution_vec2()), tex),
                 Some(tex) => if self.screen.show(ui, rect, tex).double_clicked() { self.toggle_fullscreen(ui.ctx()); },
                 None if self.pop.is_some() => {
                     ui.vertical_centered(|ui| {
@@ -493,7 +631,7 @@ impl App {
                     });
                 }
                 None => {
-                    let msg = if is_host && phase != Phase::Ended { "Pick what to share above, then click \"Share\".".to_string() } else { screen::no_picture(phase, &host_name) };
+                    let msg = if (is_host || my_turn) && !remote_sharing && phase != Phase::Ended { "Pick what to share above, then click \"Share\".".to_string() } else { screen::no_picture(phase, lost, remote_sharing, &host_name) };
                     ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(16.0).color(Color32::GRAY)));
                 }
             }
@@ -502,12 +640,12 @@ impl App {
             if !stats.is_empty() && (sharing || remote_sharing) {
                 egui::Area::new(ui.scope_id().with("stats")).fixed_pos(rect.min + egui::vec2(8.0, 8.0)).show(ui.ctx(), |ui| {
                     egui::Frame::new().fill(screen::OVERLAY).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
-                        let label = if is_host { format!("You are sharing ({viewers} watching)\n{stats}") } else { stats.clone() };
+                        let label = if sharing { format!("You are sharing ({viewers} watching)\n{stats}") } else { stats.clone() };
                         ui.add(egui::Label::new(RichText::new(label).monospace().size(12.0).color(Color32::LIGHT_GRAY)).extend());
                     });
                 });
             }
-            if !is_host && phase == Phase::InRoom {
+            if watching && phase == Phase::InRoom {
                 egui::Area::new(ui.scope_id().with("ctrls")).pivot(egui::Align2::RIGHT_TOP).fixed_pos(rect.right_top() + egui::vec2(-8.0, 8.0)).show(ui.ctx(), |ui| {
                     egui::Frame::new().fill(screen::OVERLAY).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -529,7 +667,7 @@ impl App {
     }
 
     fn pop_out(&mut self, sh: &Arc<Shared>) {
-        self.pop = Some(PopOut::open(sh.clone(), self.pop_setup));
+        self.pop = Some(PopOut::open(sh.clone(), self.settings.pop));
         self.popped.store(true, Ordering::Relaxed);
         self.screen = Screen::new("main window"); // frees the picture
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -538,7 +676,7 @@ impl App {
     /// Closes the pop-out window, if it is open.
     fn unpop(&mut self) {
         let Some(p) = self.pop.take() else { return };
-        self.pop_setup = p.setup();
+        self.settings.pop = p.setup();
         self.popped.store(false, Ordering::Relaxed);
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -560,6 +698,7 @@ impl App {
             egui::ComboBox::from_id_salt("audio").width(230.0).selected_text(truncate(&format!("Audio: {}", self.audio.label()), 36)).show_ui(ui, |ui| {
                 for a in self.audio_opts.clone() { ui.selectable_value(&mut self.audio, a.clone(), a.label()); }
             });
+            if self.audio == AudioChoice::System { self.leave_out_menu(ui); }
             if self.audio != before { self.send(Cmd::SetAudio(self.audio.clone())); }
             if ui.button("⟳").on_hover_text("Refresh screens, windows and audio sources").clicked() { self.refresh_sources(); }
             if !sharing {
@@ -570,29 +709,52 @@ impl App {
                 self.send(Cmd::StopShare);
             }
             ui.separator();
-            let q0 = self.quality;
-            egui::ComboBox::from_id_salt("res").selected_text(RES.iter().find(|r| r.0 == self.quality.max_height).map(|r| r.1).unwrap_or("Native")).show_ui(ui, |ui| {
-                for (v, l) in RES { ui.selectable_value(&mut self.quality.max_height, *v, *l); }
+            let q0 = self.settings.quality;
+            egui::ComboBox::from_id_salt("res").selected_text(RES.iter().find(|r| r.0 == self.settings.quality.max_height).map(|r| r.1).unwrap_or("Native")).show_ui(ui, |ui| {
+                for (v, l) in RES { ui.selectable_value(&mut self.settings.quality.max_height, *v, *l); }
             });
-            egui::ComboBox::from_id_salt("fps").selected_text(format!("{} fps", self.quality.fps)).show_ui(ui, |ui| {
-                for v in FPS { ui.selectable_value(&mut self.quality.fps, *v, format!("{v} fps")); }
+            egui::ComboBox::from_id_salt("fps").selected_text(format!("{} fps", self.settings.quality.fps)).show_ui(ui, |ui| {
+                for v in FPS { ui.selectable_value(&mut self.settings.quality.fps, *v, format!("{v} fps")); }
             });
-            egui::ComboBox::from_id_salt("mbps").selected_text(format!("{} Mbps", self.quality.mbps)).show_ui(ui, |ui| {
-                for v in MBPS { ui.selectable_value(&mut self.quality.mbps, *v, format!("{v} Mbps per viewer")); }
+            egui::ComboBox::from_id_salt("mbps").selected_text(format!("{} Mbps", self.settings.quality.mbps)).show_ui(ui, |ui| {
+                for v in MBPS { ui.selectable_value(&mut self.settings.quality.mbps, *v, format!("{v} Mbps per viewer")); }
             });
-            egui::ComboBox::from_id_salt("mode").selected_text(if self.quality.sharp { "Sharp (text)" } else { "Smooth (games)" }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.quality.sharp, false, "Smooth (games / video)");
-                ui.selectable_value(&mut self.quality.sharp, true, "Sharp (text / code)");
+            egui::ComboBox::from_id_salt("mode").selected_text(if self.settings.quality.sharp { "Sharp (text)" } else { "Smooth (games)" }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.settings.quality.sharp, false, "Smooth (games / video)");
+                ui.selectable_value(&mut self.settings.quality.sharp, true, "Sharp (text / code)");
             });
-            ui.checkbox(&mut self.quality.hdr_to_sdr, "HDR → SDR").on_hover_text("When your display is in HDR mode, convert the picture so colors and brightness look normal for viewers. Does nothing on a normal display.");
-            if self.quality.hdr_to_sdr && hdr_active {
+            ui.checkbox(&mut self.settings.quality.hdr_to_sdr, "HDR → SDR").on_hover_text("When your display is in HDR mode, convert the picture so colors and brightness look normal for viewers. Does nothing on a normal display.");
+            if self.settings.quality.hdr_to_sdr && hdr_active {
                 ui.end_row(); // a slider does not wrap by itself
                 ui.label("HDR brightness for viewers");
-                ui.add(egui::Slider::new(&mut self.quality.hdr_brightness, 50..=200).suffix("%"))
+                ui.add(egui::Slider::new(&mut self.settings.quality.hdr_brightness, 50..=200).suffix("%"))
                     .on_hover_text("How bright the converted picture is for viewers. 100% matches Windows' SDR content brightness; an HDR game may need more or less.");
             }
-            if self.quality != q0 { self.send(Cmd::Quality(self.quality)); }
+            if self.settings.quality != q0 { self.send(Cmd::Quality(self.settings.quality)); }
         });
+    }
+
+    /// Which programs viewers don't hear.
+    fn leave_out_menu(&mut self, ui: &mut egui::Ui) {
+        let nice = |n: &str| if n.to_lowercase().ends_with(".exe") { n[..n.len() - 4].to_string() } else { n.to_string() };
+        let out = &mut self.settings.leave_out;
+        let label = match &out[..] { [] => "nothing".to_string(), [a] => nice(a), [a, rest @ ..] => format!("{} + {}", nice(a), rest.len()) };
+        let mut names: Vec<String> = out.clone();
+        let playing = self.audio_opts.iter().filter_map(|a| if let AudioChoice::App { name, .. } = a { Some(name.clone()) } else { None });
+        for n in playing.chain(["Discord.exe".to_string()]) { if n.to_lowercase().ends_with(".exe") && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) { names.push(n); } }
+        names.sort_by_key(|n| n.to_lowercase());
+        let before = out.clone();
+        egui::containers::menu::MenuButton::new(truncate(&format!("Left out: {label}"), 32)).config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui, |ui| {
+            ui.label("Viewers don't hear:");
+            for n in &names {
+                let mut on = out.iter().any(|x| x.eq_ignore_ascii_case(n));
+                if ui.checkbox(&mut on, nice(n)).changed() {
+                    if on { out.push(n.clone()); } else { out.retain(|x| !x.eq_ignore_ascii_case(n)); }
+                }
+            }
+            ui.label(RichText::new("Programs show up here once they have played a sound. Use ⟳ to look again.").weak().small());
+        }).0.on_hover_text("Programs that are kept out of the stream's sound, so people in a call don't hear themselves");
+        if *out != before { self.send(Cmd::LeaveOut(self.settings.leave_out.clone())); }
     }
 
     fn is_host(&self) -> bool { self.shared.as_ref().is_some_and(|s| s.st.lock().unwrap().is_host) }
@@ -607,16 +769,25 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, sh: &Arc<Shared>, phase: Phase) {
-        let (roster, host, files, transfers, can_files) = {
+        let (roster, host, people, streamer, files, transfers, can_files) = {
             let s = sh.st.lock().unwrap();
-            (s.roster.clone(), s.host_name.clone(), s.files.len(), s.transfers.clone(), phase == Phase::InRoom && (s.is_host || s.files_ready))
+            (s.roster.clone(), s.host_name.clone(), if s.is_host { s.people.clone() } else { Vec::new() }, s.streamer.clone(), s.files.len(), s.transfers.clone(), phase == Phase::InRoom && (s.is_host || s.files_ready))
         };
         ui.add_space(6.0);
         ui.strong(format!("In room ({})", roster.len()));
         ui.horizontal_wrapped(|ui| {
             for n in &roster {
                 let t = if *n == host { format!("{n} ★") } else { n.clone() };
-                ui.label(RichText::new(t).color(name_color(n)));
+                let t = RichText::new(t).color(name_color(n));
+                match people.iter().find(|p| p.name == *n) {
+                    Some(p) => { ui.menu_button(t, |ui| {
+                        if p.name == streamer { if ui.button("Take the stream back").clicked() { self.send(Cmd::TakeBack); ui.close(); } }
+                        else if p.can_stream { if ui.button("Let them share their screen").clicked() { self.send(Cmd::GiveTurn(p.peer.clone())); ui.close(); } }
+                        else { ui.label(RichText::new("Can't share with their older version").weak()); }
+                        if ui.button("Remove from room").on_hover_text("They have to be let in again to come back").clicked() { self.send(Cmd::Kick(p.peer.clone())); ui.close(); }
+                    }).response.on_hover_text("Click for more"); }
+                    None => { ui.label(t); }
+                }
             }
         });
         ui.separator();
@@ -816,5 +987,28 @@ fn chrono_local(unix_secs: i64) -> String {
         let mut local = SYSTEMTIME::default();
         if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() { return String::new(); }
         format!("{:02}:{:02}", local.wHour, local.wMinute)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_and_repair_themselves() {
+        let mut s = Settings { name: "Bob".into(), volume: 0.4, no_audio: true, leave_out: vec!["Spotify.exe".into(), "Discord.exe".into()], turn: "turn:x".into(), ..Default::default() }.checked();
+        s.quality.fps = 30; s.quality.max_height = Some(1080); s.quality.hdr_brightness = 120;
+        s.pop = PopSetup { pin: false, opacity: 60, place: Some([-1900, 40, 640, 360]) };
+        let back = serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap().checked();
+        assert!(back == s);
+        // from 0.5.0
+        let old = serde_json::from_str::<Settings>(r#"{"name":"Bob","codec":"video/VP9","turn":"","gpu_known":true}"#).unwrap().checked();
+        assert!(old.codec == "video/VP9" && old.volume == 1.0 && old.leave_out == ["Discord.exe"] && old.pop.pin && old.quality == Quality::default());
+        // nonsense
+        let bad = serde_json::from_str::<Settings>(r#"{"volume":-3,"quality":{"fps":7,"mbps":0,"max_height":3,"hdr_brightness":9999},"pop":{"opacity":0,"place":[0,0,1,1]}}"#).unwrap().checked();
+        assert!(bad.volume == 0.0 && bad.quality == Quality { hdr_brightness: 200, ..Default::default() } && bad.pop == PopSetup { opacity: 20, ..Default::default() });
+        // a reset keeps only the name
+        let r = s.reset();
+        assert!(r == Settings { name: "Bob".into(), ..Default::default() }.checked() && r != s);
     }
 }

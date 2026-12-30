@@ -1,6 +1,6 @@
 # HQ ScreenShare
 
-Share your screen or a single game with friends: one person hosts, everyone with the room code watches, chats and swaps files.
+Share your screen or a single game with friends: one person hosts and lets friends in with a room code; everyone in the room watches, chats and swaps files, and can take a turn at sharing.
 
 **[Download for Windows](https://github.com/Slop-Jamz/HQscreenshare/releases/latest/download/HQ-ScreenShare.exe)** (Windows 10 or 11, nothing to install)
 

@@ -4,6 +4,7 @@ mod audio;
 mod files;
 mod hdr;
 mod hwenc;
+mod people;
 mod playback;
 mod protocol;
 mod room;
@@ -14,6 +15,7 @@ mod update;
 mod video;
 mod view;
 mod wgc;
+mod win;
 
 fn main() -> eframe::Result {
     // Helper processes started by the self-test / benchmark.
@@ -21,12 +23,14 @@ fn main() -> eframe::Result {
     match args.get(1).map(String::as_str) {
         Some("--testtone") => { selftest::tone(args[2].parse().unwrap_or(440.0)); return Ok(()); }
         Some("--testwindow") => return selftest::test_window(),
+        Some("--testcrash") => { selftest::crash_dummy(&args[2]); return Ok(()); }
+        Some("--oldtest") => { print!("{}", selftest::run_old(&args[2])); return Ok(()); }
         Some("--testviewer") => { selftest::headless_viewer(&args[2]); return Ok(()); }
         Some("--cpubench") => { print!("{}", selftest::cpu_bench()); return Ok(()); }
         _ => {}
     }
-    if std::env::args().any(|a| a == "--selftest" || a == "--filetest") {
-        let report = if args[1] == "--filetest" { selftest::run_files() } else { selftest::run() };
+    if std::env::args().any(|a| a == "--selftest" || a == "--filetest" || a == "--peopletest" || a == "--swaptest" || a == "--windowtest") {
+        let report = match args[1].as_str() { "--filetest" => selftest::run_files(), "--peopletest" => selftest::run_people(), "--swaptest" => selftest::run_swap(), "--windowtest" => selftest::run_window(), _ => selftest::run() };
         let path = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("selftest.txt")));
         if let Some(p) = path { let _ = std::fs::write(p, &report); }
         print!("{report}");
